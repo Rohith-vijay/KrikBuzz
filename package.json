@@ -1,0 +1,27 @@
+{
+  "name": "krikbuzz-live",
+  "version": "1.0.0",
+  "description": "Krikbuzz Live: a real-time cricket match centre (scoreboard, ball-by-ball feed, predictions, fan chat, AI commentary and Ask the match).",
+  "type": "module",
+  "main": "src/server.js",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning src/server.js",
+    "dev": "node --disable-warning=ExperimentalWarning --watch src/server.js",
+    "test": "node --disable-warning=ExperimentalWarning --test --test-concurrency=1 \"test/*.test.js\"",
+    "test:unit": "node --disable-warning=ExperimentalWarning --test test/unit.*.test.js",
+    "test:contract": "node --disable-warning=ExperimentalWarning --test test/contract.test.js",
+    "load": "node scripts/loadtest.js"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "bcryptjs": "^3.0.3",
+    "express": "^5.3.0",
+    "ioredis": "^6.2.0",
+    "jsonwebtoken": "^9.0.3",
+    "web-push": "^4.0.0",
+    "ws": "^8.23.4"
+  }
+}
