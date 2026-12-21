@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { BUCKETS } from './cricket/scoreboard.js';
 import { moderate } from './ai/moderation.js';
 import { askMatch } from './ai/ask.js';
+import { createAssets } from './assets.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const EMAIL_RE = /^[^\s@]{1,64}@[^\s@]{1,190}\.[^\s@]{2,}$/;
@@ -23,15 +24,28 @@ export function createApp({ cfg, store, bus, auth, llm, sims, push, limiter, hub
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
+  const publicDir = path.join(__dirname, '..', 'public');
+  // the client renders the scorecard with the exact same pure module as the server
+  const assets = createAssets({ publicDir, sharedScoreboard: path.join(__dirname, 'cricket', 'scoreboard.js') });
   app.use(compression({ threshold: 1024 }));
   app.use(express.json({ limit: '16kb' }));
   app.use((req, res, next) => {
     res.set({
       'X-Content-Type-Options': 'nosniff',
-      'Referrer-Policy': 'no-referrer',
+      'Referrer-Policy': 'strict-origin-when-cross-origin',
       'X-Frame-Options': 'DENY',
-      'Content-Security-Policy': "default-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data:; style-src 'self' 'unsafe-inline'",
+      'Cross-Origin-Opener-Policy': 'same-origin',
+      'Cross-Origin-Resource-Policy': 'same-origin',
+      // the mic is used by "Ask by voice"; nothing else needs device access
+      'Permissions-Policy': 'microphone=(self), camera=(), geolocation=(), payment=(), usb=()',
+      'Content-Security-Policy': [
+        "default-src 'self'",
+        `script-src 'self' ${assets.current().scriptHashes.join(' ')}`.trim(),
+        "connect-src 'self' ws: wss:", "img-src 'self' data:", "style-src 'self' 'unsafe-inline'", "font-src 'self'",
+        "object-src 'none'", "base-uri 'none'", "form-action 'self'", "frame-ancestors 'none'", "manifest-src 'self'", "worker-src 'self'",
+      ].join('; '),
     });
+    if (req.secure) res.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
     next();
   });
 
@@ -62,7 +76,35 @@ export function createApp({ cfg, store, bus, auth, llm, sims, push, limiter, hub
     simulators: [...sims.sims.values()].map((s) => s.status()),
     websockets: hub?.stats,
     llm: llm.info,
+    clientTelemetry: telemetrySummary(),
   }));
+
+  // ---------------- client telemetry (real-user web vitals and JS errors) ----------------
+  const VITALS = new Set(['LCP', 'CLS', 'INP', 'FCP', 'TTFB']);
+  const vitals = new Map(); // name -> last 200 samples
+  let clientErrors = 0;
+  const p75 = (arr) => { const s = [...arr].sort((a, b) => a - b); return s[Math.floor(s.length * 0.75)] ?? null; };
+  function telemetrySummary() {
+    const out = { errors: clientErrors };
+    for (const [k, v] of vitals) out[k] = { p75: p75(v), samples: v.length };
+    return out;
+  }
+  app.post('/api/telemetry', limit('telemetry', 30, 60_000, byIp), (req, res) => {
+    const items = Array.isArray(req.body?.events) ? req.body.events.slice(0, 20) : [];
+    if (!items.length) return bad(res, 400, 'events[] is required');
+    for (const e of items) {
+      if (e?.kind === 'vital' && VITALS.has(e.name) && Number.isFinite(e.value) && e.value >= 0 && e.value < 600_000) {
+        const arr = vitals.get(e.name) || [];
+        arr.push(Math.round(e.value * 1000) / 1000);
+        if (arr.length > 200) arr.shift();
+        vitals.set(e.name, arr);
+      } else if (e?.kind === 'error') {
+        clientErrors++;
+        console.warn(`[client error] ${clean(e.message).slice(0, 300)} @ ${clean(e.source).slice(0, 200)}`);
+      }
+    }
+    res.status(204).end();
+  });
 
   // ---------------- auth ----------------
   app.post('/api/auth/signup', limit('signup', cfg.authLimitPerMin, 60_000, byIp), wrap(async (req, res) => {
@@ -261,14 +303,23 @@ export function createApp({ cfg, store, bus, auth, llm, sims, push, limiter, hub
 
   // ---------------- static client ----------------
   app.use('/api', (_req, res) => bad(res, 404, 'Not found'));
-  // the client renders the scorecard with the exact same pure module as the server
-  app.get('/shared/scoreboard.js', (_req, res) => res.type('text/javascript').sendFile(path.join(__dirname, 'cricket', 'scoreboard.js')));
-  app.use(express.static(path.join(__dirname, '..', 'public'), {
+  app.use(assets.serve);
+  app.get(['/', '/index.html'], assets.sendIndex);
+  app.get('/favicon.ico', (_req, res) => res.redirect(301, '/icons/icon.svg'));
+  app.use(express.static(publicDir, {
+    index: false,
     setHeaders: (res, file) => {
-      if (file.endsWith('sw.js') || file.endsWith('.html')) res.set('Cache-Control', 'no-cache');
+      if (/sw\.js$|\.webmanifest$/.test(file)) res.set('Cache-Control', 'no-cache');
+      else if (file.includes(`${path.sep}icons${path.sep}`)) res.set('Cache-Control', 'public, max-age=604800');
+      else res.set('Cache-Control', 'public, max-age=3600');
     },
   }));
-  app.get(/^\/(?!api|ws).*/, (_req, res) => res.sendFile(path.join(__dirname, '..', 'public', 'index.html')));
+  // client-side routes (e.g. /?match=x#chat) get the app; a missing file is a real 404
+  app.get(/^\/(?!api\/|ws)[^.]*$/, assets.sendIndex);
+  app.use((req, res) => {
+    if (req.accepts(['html', 'json']) === 'json') return bad(res, 404, 'Not found');
+    res.status(404).type('html').send('<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Not found · Krikbuzz Live</title><body style="font:16px system-ui;text-align:center;padding:15vh 1rem"><h1>Not found</h1><p>That page is not part of the match centre.</p><p><a href="/">Back to the live match</a></p></body>');
+  });
 
   // errors
   app.use((err, _req, res, _next) => {

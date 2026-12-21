@@ -8,12 +8,13 @@
     "node": ">=22.13"
   },
   "scripts": {
-    "start": "node --disable-warning=ExperimentalWarning src/server.js",
-    "dev": "node --disable-warning=ExperimentalWarning --watch src/server.js",
+    "start": "node --env-file-if-exists=.env --disable-warning=ExperimentalWarning src/server.js",
+    "dev": "node --env-file-if-exists=.env --disable-warning=ExperimentalWarning --watch src/server.js",
     "test": "node --disable-warning=ExperimentalWarning --test --test-concurrency=1 \"test/*.test.js\"",
-    "test:unit": "node --disable-warning=ExperimentalWarning --test test/unit.*.test.js",
-    "test:contract": "node --disable-warning=ExperimentalWarning --test test/contract.test.js",
-    "load": "node scripts/loadtest.js"
+    "test:unit": "node --disable-warning=ExperimentalWarning --test \"test/unit.*.test.js\"",
+    "test:contract": "node --disable-warning=ExperimentalWarning --test --test-concurrency=1 \"test/contract*.test.js\"",
+    "load": "node scripts/loadtest.js",
+    "test:e2e": "node --disable-warning=ExperimentalWarning --test test/e2e.browser.test.js"
   },
   "license": "MIT",
   "dependencies": {
@@ -24,5 +25,9 @@
     "jsonwebtoken": "^9.0.3",
     "web-push": "^4.0.0",
     "ws": "^8.23.4"
+  },
+  "devDependencies": {
+    "axe-core": "^4.14.1",
+    "puppeteer-core": "^26.3.0"
   }
 }

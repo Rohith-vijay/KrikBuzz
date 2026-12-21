@@ -4,7 +4,7 @@
     {
       "name": "krikbuzz",
       "runtimeExecutable": "node",
-      "runtimeArgs": ["--disable-warning=ExperimentalWarning", "src/server.js"],
+      "runtimeArgs": ["--env-file-if-exists=.env", "--disable-warning=ExperimentalWarning", "src/server.js"],
       "port": 3000
     }
   ]
