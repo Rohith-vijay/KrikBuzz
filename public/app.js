@@ -8,6 +8,7 @@ const CACHE_KEY = `kb:cache:${MATCH}`;
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const last = (n) => (n ? n.split(' ').slice(-1)[0] : '');
+const short = (team) => team.split(' ').map((w) => w[0]).join('').toUpperCase();
 
 const S = {
   meta: null,
@@ -43,18 +44,25 @@ async function api(path, { method = 'GET', body } = {}) {
     throw Object.assign(new Error('Network error, check your connection.'), { status: 0 });
   }
   const data = await res.json().catch(() => ({}));
-  if (res.status === 401 && S.token) setAuth(null, null);
+  if (res.status === 401 && S.token && !path.startsWith('/api/auth/')) {
+    setAuth(null, null);
+    toast('Your session expired. Please sign in again.');
+  }
   if (!res.ok) throw Object.assign(new Error(data.error || `Request failed (${res.status})`), { status: res.status, data });
   return data;
 }
 
 // ---------------------------------------------------------------- toasts / a11y
 function toast(text, kind = '') {
+  const box = $('toasts');
+  while (box.children.length >= 3) box.firstElementChild.remove(); // never bury the screen in toasts
   const el = document.createElement('div');
   el.className = `toast ${kind}`;
   el.textContent = text;
-  $('toasts').append(el);
-  setTimeout(() => el.remove(), 4000);
+  el.title = 'Dismiss';
+  el.addEventListener('click', () => el.remove());
+  box.append(el);
+  setTimeout(() => el.remove(), kind === 'wicket' ? 6000 : 4000);
 }
 function announce(text) {
   const el = $('srAnnounce');
@@ -64,7 +72,8 @@ function announce(text) {
 
 // ---------------------------------------------------------------- tabs (WAI-ARIA tabs pattern)
 const tabs = [...document.querySelectorAll('[role="tab"]')];
-function selectTab(tab, focus = false) {
+const TAB_IDS = tabs.map((t) => t.id.replace('tab-', ''));
+function selectTab(tab, focus = false, { push = true } = {}) {
   for (const t of tabs) {
     const on = t === tab;
     t.setAttribute('aria-selected', String(on));
@@ -73,11 +82,20 @@ function selectTab(tab, focus = false) {
   }
   S.tab = tab.id.replace('tab-', '');
   if (focus) tab.focus();
+  // every tab has its own URL (#chat, #predict…): shareable, and Back returns to the previous tab
+  const hash = S.tab === 'live' ? '' : `#${S.tab}`;
+  if (push && location.hash !== hash) history.pushState(null, '', hash || location.pathname + location.search);
+  tab.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   if (S.tab === 'chat') { S.chatUnread = 0; renderBadge(); scrollChat(); }
   if (S.tab === 'leaders') loadLeaderboard();
   if (S.tab === 'card' && S.cardDirty) renderScorecard();
   if (S.tab === 'predict') loadMyPredictions();
 }
+function tabFromHash() {
+  const id = location.hash.slice(1);
+  return TAB_IDS.includes(id) ? $(`tab-${id}`) : tabs[0];
+}
+window.addEventListener('popstate', () => selectTab(tabFromHash(), false, { push: false }));
 tabs.forEach((t, i) => {
   t.addEventListener('click', () => selectTab(t));
   t.addEventListener('keydown', (e) => {
@@ -99,8 +117,10 @@ function setAuth(token, user) {
 }
 function renderAccount() {
   const b = $('accountBtn');
-  b.innerHTML = S.user ? `<span class="acct-name">${esc(S.user.name.split(' ')[0])} · </span>Sign out` : 'Sign in';
-  b.setAttribute('aria-label', S.user ? `Signed in as ${S.user.name}. Sign out` : 'Sign in');
+  // the accessible name starts with the visible text, so voice control ("click Sign out") works
+  b.innerHTML = S.user
+    ? `<span class="acct-name">${esc(S.user.name.split(' ')[0])} · </span>Sign out<span class="sr-only"> (signed in as ${esc(S.user.name)})</span>`
+    : 'Sign in';
 }
 let authMode = 'login';
 function openAuth(hint) {
@@ -111,12 +131,30 @@ function openAuth(hint) {
   $('authDialog').showModal();
   $('authEmail').focus();
 }
+$('authDialog').addEventListener('click', (e) => { if (e.target === $('authDialog')) $('authDialog').close(); });
+$('pwToggle').addEventListener('click', () => {
+  const pw = $('authPassword');
+  const show = pw.type === 'password';
+  pw.type = show ? 'text' : 'password';
+  $('pwToggle').textContent = show ? 'Hide' : 'Show';
+  $('pwToggle').setAttribute('aria-pressed', String(show));
+  pw.focus();
+});
+function validateAuth(body) {
+  for (const id of ['authName', 'authEmail', 'authPassword']) $(id).removeAttribute('aria-invalid');
+  const fail = (id, msg) => { $(id).setAttribute('aria-invalid', 'true'); $(id).focus(); return msg; };
+  if (authMode === 'signup' && !body.name) return fail('authName', 'Please enter a name.');
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(body.email)) return fail('authEmail', 'Please enter a valid email address.');
+  if (body.password.length < 8) return fail('authPassword', 'Password must be at least 8 characters.');
+  return '';
+}
 function syncAuthMode() {
   const signup = authMode === 'signup';
   $('authTitle').textContent = signup ? 'Create account' : 'Sign in';
   $('authSubmit').textContent = signup ? 'Create account' : 'Sign in';
   $('nameField').hidden = !signup;
   $('authPassword').autocomplete = signup ? 'new-password' : 'current-password';
+  $('authPwHint').hidden = !signup;
   $('authSwitch').textContent = signup ? 'Have an account? Sign in' : 'New here? Create an account';
 }
 $('accountBtn').addEventListener('click', () => {
@@ -128,12 +166,15 @@ $('authForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   const body = { email: $('authEmail').value.trim(), password: $('authPassword').value };
   if (authMode === 'signup') body.name = $('authName').value.trim();
+  const invalid = validateAuth(body);
+  if (invalid) { $('authError').textContent = invalid; return; }
   const btn = $('authSubmit');
   btn.disabled = true;
   $('authError').textContent = '';
   try {
     const r = await api(`/api/auth/${authMode === 'signup' ? 'signup' : 'login'}`, { method: 'POST', body });
     setAuth(r.token, r.user);
+    $('authPassword').value = '';
     $('authDialog').close();
     toast(`Welcome, ${r.user.name}!`);
     loadMyPredictions();
@@ -180,9 +221,15 @@ async function loadInitial() {
       $('retryLoad').onclick = () => location.reload();
       throw err;
     }
-    $('offline').hidden = false;
+    showOffline();
   }
   renderAll();
+}
+function showOffline() {
+  const c = JSON.parse(localStorage.getItem(CACHE_KEY) || 'null');
+  const at = c?.at ? new Date(c.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : null;
+  $('offline').textContent = `You're offline. Showing the scorecard saved${at ? ` at ${at}` : ''}; it updates when you reconnect.`;
+  $('offline').hidden = false;
 }
 
 function onBall(b, { live }) {
@@ -218,6 +265,7 @@ function connect() {
   S.ws = ws;
   ws.onmessage = (ev) => {
     S.lastMsgAt = Date.now();
+    if (!$('offline').hidden && navigator.onLine) $('offline').hidden = true; // data is flowing again
     let m;
     try { m = JSON.parse(ev.data); } catch { return; }
     switch (m.type) {
@@ -271,8 +319,13 @@ async function reconnect() {
 setInterval(() => {
   if (S.ws?.readyState === 1 && S.lastMsgAt && Date.now() - S.lastMsgAt > 25_000) S.ws.close();
 }, 4000);
-window.addEventListener('online', () => { S.retry = 0; reconnect(); });
-window.addEventListener('offline', () => { setConn('down', 'Offline'); $('offline').hidden = false; });
+window.addEventListener('online', () => {
+  S.retry = 0;
+  // a short blip may not have dropped the socket: if it is still open, we are live again
+  if (S.ws?.readyState === 1) { $('offline').hidden = true; setConn('live', 'Live'); }
+  reconnect();
+});
+window.addEventListener('offline', () => { setConn('down', 'Offline'); saveCache(); showOffline(); });
 document.addEventListener('visibilitychange', () => { if (!document.hidden) reconnect(); });
 
 function setConn(kind, text) {
@@ -317,8 +370,13 @@ function renderHero() {
   const now = `${inn.runs}/${inn.wickets}`;
   $('batTeam').textContent = inn.battingTeam;
   $('scoreNum').textContent = now;
-  if (prev !== now) { $('scoreNum').classList.remove('bump'); void $('scoreNum').offsetWidth; $('scoreNum').classList.add('bump'); }
+  // Web Animations API: restarts the bump without the forced reflow of the remove/offsetWidth/add trick
+  if (prev && prev !== now && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    $('scoreNum').animate([{ transform: 'scale(1)' }, { transform: 'scale(1.08)', offset: 0.4 }, { transform: 'scale(1)' }], { duration: 450, easing: 'ease-out' });
+  }
   $('scoreHeading').setAttribute('aria-label', `${inn.battingTeam} ${inn.runs} for ${inn.wickets}, ${inn.overs} overs`);
+  // the live score in the tab title, so a background tab still shows it
+  document.title = `${short(inn.battingTeam)} ${now} (${inn.overs}) · Krikbuzz Live`;
   $('overs').textContent = inn.overs;
   $('crr').textContent = inn.runRate.toFixed(2);
   $('targetWrap').hidden = !c.target;
@@ -420,7 +478,7 @@ function renderSummaries() {
   const list = S.summaries.filter((s) => s.game === S.game || (s.game === S.game - 1 && s.innings === 2 && S.balls.length < 30));
   $('summaries').innerHTML = list.slice().reverse().map((s) => `
     <article class="card summary-card" aria-label="Innings ${s.innings} summary">
-      <h3>${s.game !== S.game ? 'Last game · ' : ''}Innings ${s.innings} summary</h3>
+      <h2 class="h3">${s.game !== S.game ? 'Last game · ' : ''}Innings ${s.innings} summary</h2>
       <p>${esc(s.summary)}</p>
       <ul>${s.highlights.map((h) => `<li>${esc(h)}</li>`).join('')}</ul>
     </article>`).join('');
@@ -453,7 +511,7 @@ function renderScorecard() {
   if (!c || !c.innings.length) { $('scorecard').innerHTML = '<p class="empty">The scorecard appears after the first ball.</p>'; return; }
   $('scorecard').innerHTML = c.innings.map((inn) => `
     <section class="inn" aria-label="Innings ${inn.innings}: ${esc(inn.battingTeam)}">
-      <h3><span>${esc(inn.battingTeam)}</span><span>${inn.runs}/${inn.wickets} (${inn.overs})</span></h3>
+      <h3 class="inn-head"><span>${esc(inn.battingTeam)}</span><span>${inn.runs}/${inn.wickets} (${inn.overs})</span></h3>
       ${overChart(inn)}
       <div class="table-wrap"><table>
         <caption class="sr-only">Batting, ${esc(inn.battingTeam)}</caption>
@@ -630,9 +688,22 @@ function onChat(m) {
   while (list.children.length > 200) list.firstElementChild.remove();
   $('chatEmpty').hidden = true;
   if (atBottom || S.user?.id === m.user.id) scrollChat();
+  else if (S.tab === 'chat') $('chatJump').hidden = false; // don't yank a fan who scrolled up to read
   if (S.tab !== 'chat') { S.chatUnread++; renderBadge(); }
 }
-function scrollChat() { const l = $('chatList'); l.scrollTop = l.scrollHeight; }
+function scrollChat() { const l = $('chatList'); l.scrollTop = l.scrollHeight; $('chatJump').hidden = true; }
+$('chatJump').addEventListener('click', scrollChat);
+$('chatList').addEventListener('scroll', () => {
+  const l = $('chatList');
+  if (l.scrollHeight - l.scrollTop - l.clientHeight < 60) $('chatJump').hidden = true;
+}, { passive: true });
+function updateCount() {
+  const n = $('chatInput').value.length;
+  const el = $('chatCount');
+  el.textContent = `${n}/280`;
+  el.classList.toggle('near', n > 250);
+}
+$('chatInput').addEventListener('input', updateCount);
 function renderBadge() { const b = $('chatBadge'); b.hidden = !S.chatUnread; b.textContent = S.chatUnread > 99 ? '99+' : S.chatUnread; }
 async function loadChat() {
   try {
@@ -658,6 +729,7 @@ $('chatForm').addEventListener('submit', async (e) => {
   try {
     const { message } = await api(`/api/matches/${MATCH}/chat`, { method: 'POST', body: { text } });
     input.value = '';
+    updateCount();
     onChat(message);
   } catch (err) {
     $('chatError').textContent = err.status === 422
@@ -786,10 +858,94 @@ $('adminBar').addEventListener('click', async (e) => {
   }
 });
 
+// ---------------------------------------------------------------- theme (system by default, remembered when chosen)
+const darkQuery = matchMedia('(prefers-color-scheme: dark)');
+const isDark = () => (document.documentElement.dataset.theme || (darkQuery.matches ? 'dark' : 'light')) === 'dark';
+function syncTheme() {
+  const dark = isDark();
+  $('themeLabel').textContent = `Switch to ${dark ? 'light' : 'dark'} theme`;
+  $('themeBtn').title = $('themeLabel').textContent;
+  $('themeBtn').setAttribute('aria-pressed', String(dark));
+}
+$('themeBtn').addEventListener('click', () => {
+  const next = isDark() ? 'light' : 'dark';
+  document.documentElement.dataset.theme = next;
+  try { localStorage.setItem('kb:theme', next); } catch { /* private mode */ }
+  syncTheme();
+});
+darkQuery.addEventListener('change', syncTheme);
+
+// ---------------------------------------------------------------- share
+$('shareBtn').addEventListener('click', async () => {
+  const inn = S.card?.innings.at(-1);
+  const text = inn ? `${inn.battingTeam} ${inn.runs}/${inn.wickets} (${inn.overs} ov)${S.card.target ? `, target ${S.card.target}` : ''}. Follow ball by ball on Krikbuzz Live` : 'Follow the match live on Krikbuzz Live';
+  const url = location.origin + location.pathname + location.search;
+  try {
+    if (navigator.share) await navigator.share({ title: 'Krikbuzz Live', text, url });
+    else { await navigator.clipboard.writeText(`${text}: ${url}`); toast('Score and link copied'); }
+  } catch (err) {
+    if (err?.name !== 'AbortError') toast("Couldn't share, copy the address bar link instead");
+  }
+});
+
+// ---------------------------------------------------------------- install prompt (Chromium; iOS uses Share > Add to Home Screen)
+let installEvt = null;
+window.addEventListener('beforeinstallprompt', (e) => {
+  e.preventDefault();
+  installEvt = e;
+  if (localStorage.getItem('kb:installDismissed')) return;
+  $('installCard').hidden = false;
+});
+$('installBtn').addEventListener('click', async () => {
+  $('installCard').hidden = true;
+  if (!installEvt) return;
+  installEvt.prompt();
+  const { outcome } = await installEvt.userChoice;
+  installEvt = null;
+  if (outcome === 'accepted') toast('Installed. Find Krikbuzz on your home screen');
+});
+$('installDismiss').addEventListener('click', () => { $('installCard').hidden = true; localStorage.setItem('kb:installDismissed', '1'); });
+window.addEventListener('appinstalled', () => { $('installCard').hidden = true; });
+
+// ---------------------------------------------------------------- real-user monitoring: web vitals + JS errors
+const telemetry = [];
+function queueEvent(e) { if (telemetry.length < 20) telemetry.push(e); }
+function flushTelemetry() {
+  if (!telemetry.length) return;
+  const body = JSON.stringify({ events: telemetry.splice(0) });
+  if (!navigator.sendBeacon?.('/api/telemetry', new Blob([body], { type: 'application/json' }))) {
+    fetch('/api/telemetry', { method: 'POST', body, headers: { 'content-type': 'application/json' }, keepalive: true }).catch(() => {});
+  }
+}
+function observeVitals() {
+  const vit = {};
+  const po = (type, fn, opts = {}) => { try { new PerformanceObserver((l) => l.getEntries().forEach(fn)).observe({ type, buffered: true, ...opts }); } catch { /* unsupported */ } };
+  po('largest-contentful-paint', (e) => { vit.LCP = e.startTime; });
+  po('paint', (e) => { if (e.name === 'first-contentful-paint') vit.FCP = e.startTime; });
+  let cls = 0;
+  po('layout-shift', (e) => { if (!e.hadRecentInput) { cls += e.value; vit.CLS = cls; } });
+  po('event', (e) => { if (e.interactionId) vit.INP = Math.max(vit.INP || 0, e.duration); }, { durationThreshold: 40 });
+  const nav = performance.getEntriesByType('navigation')[0];
+  if (nav) vit.TTFB = nav.responseStart;
+  let sent = false;
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'hidden') return;
+    if (!sent) { sent = true; for (const [name, value] of Object.entries(vit)) queueEvent({ kind: 'vital', name, value }); }
+    flushTelemetry();
+  });
+}
+window.addEventListener('error', (e) => { queueEvent({ kind: 'error', message: e.message, source: `${e.filename}:${e.lineno}` }); setTimeout(flushTelemetry, 2000); });
+window.addEventListener('unhandledrejection', (e) => { queueEvent({ kind: 'error', message: String(e.reason?.message || e.reason), source: 'promise' }); setTimeout(flushTelemetry, 2000); });
+
 // ---------------------------------------------------------------- boot
+syncTheme();
+observeVitals();
+if (location.hash) selectTab(tabFromHash(), false, { push: false });
 renderAccount();
 renderAdmin();
 renderMyPredictions();
 loadInitial().then(() => connect(), () => setTimeout(connect, 2000));
-loadChat();
-setupPwa();
+// not needed for the first paint: chat history and the service worker wait for an idle moment
+const idle = window.requestIdleCallback || ((fn) => setTimeout(fn, 300));
+idle(() => loadChat(), { timeout: 2000 });
+idle(() => setupPwa(), { timeout: 4000 });

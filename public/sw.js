@@ -1,5 +1,5 @@
 // Krikbuzz Live service worker: offline app shell + last scorecard, and wicket push notifications.
-const VERSION = 'kb-v2';
+const VERSION = 'kb-v3';
 const SHELL = ['/', '/index.html', '/styles.css', '/app.js', '/shared/scoreboard.js', '/manifest.webmanifest', '/icons/icon.svg', '/icons/icon-192.png'];
 
 self.addEventListener('install', (e) => {
@@ -26,7 +26,7 @@ self.addEventListener('fetch', (e) => {
   e.respondWith(fetch(e.request).then((res) => {
     if (res.ok) { const copy = res.clone(); caches.open(VERSION).then((c) => c.put(e.request, copy)); }
     return res;
-  }).catch(() => caches.match(e.request).then((r) => r || caches.match('/index.html'))));
+  }).catch(() => caches.match(e.request, { ignoreSearch: true }).then((r) => r || (e.request.mode === 'navigate' ? caches.match('/', { ignoreSearch: true }) : undefined))));
 });
 
 self.addEventListener('push', (e) => {

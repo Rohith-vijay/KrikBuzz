@@ -5,11 +5,21 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Krikbuzz Live</title>
   <meta name="description" content="Live cricket match centre: ball-by-ball, predictions, fan chat and Ask the match.">
+  <meta name="color-scheme" content="light dark">
   <meta name="theme-color" content="#0b1a2b">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Krikbuzz Live: ball-by-ball cricket">
+  <meta property="og:description" content="Live score, ball-by-ball commentary, predict the next over, fan chat and Ask the match.">
+  <meta property="og:image" content="/icons/icon-512.png">
+  <meta name="twitter:card" content="summary">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <script>try{var t=localStorage.getItem('kb:theme');if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/icons/icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/icons/icon-192.png">
   <link rel="stylesheet" href="/styles.css">
+  <!--modulepreload-->
   <script type="module" src="/app.js"></script>
 </head>
 <body>
@@ -26,17 +36,25 @@
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22a2.5 2.5 0 0 0 2.5-2.5h-5A2.5 2.5 0 0 0 12 22Zm7-6V11a7 7 0 0 0-5-6.7V3.5a2 2 0 0 0-4 0v.8A7 7 0 0 0 5 11v5l-2 2v1h18v-1Z" fill="currentColor"/></svg>
         <span class="sr-only">Wicket alerts</span>
       </button>
+      <button id="themeBtn" class="icon-btn" type="button" title="Switch theme">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a9 9 0 1 0 9 9 7 7 0 0 1-9-9Z" fill="currentColor"/></svg>
+        <span class="sr-only" id="themeLabel">Switch to dark theme</span>
+      </button>
       <button id="accountBtn" class="btn btn-ghost" type="button">Sign in</button>
     </div>
   </header>
 
+  <noscript><div class="banner">Krikbuzz Live needs JavaScript for the live score. Please turn it on and reload.</div></noscript>
   <div id="offline" class="banner" role="status" hidden>You're offline. Showing the last scorecard we saved.</div>
 
   <main id="main">
     <section class="hero" aria-labelledby="scoreHeading">
       <div id="heroLoading" class="skeleton-hero" aria-hidden="true"><div></div><div></div><div></div></div>
       <div id="hero" hidden>
-        <p class="match-title" id="matchTitle"></p>
+        <div class="hero-top">
+          <p class="match-title" id="matchTitle"></p>
+          <button id="shareBtn" class="hero-btn" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 16a3 3 0 0 0-2.4 1.2l-6.7-3.4a3 3 0 0 0 0-1.6l6.7-3.4A3 3 0 1 0 15 7l-6.7 3.4a3 3 0 1 0 0 3.2L15 17a3 3 0 1 0 3-1Z" fill="currentColor"/></svg>Share</button>
+        </div>
         <div class="score-row">
           <h1 id="scoreHeading" class="score"><span id="batTeam" class="bat-team"></span> <span id="scoreNum" class="score-num"></span></h1>
           <div class="overs"><span id="overs"></span> <small>ov</small></div>
@@ -80,6 +98,10 @@
         </div>
         <p id="adminStatus" class="muted" role="status"></p>
       </div>
+      <div id="installCard" class="card install-card" hidden>
+        <p><strong>Install Krikbuzz Live</strong><br><span class="muted">Opens full screen, works offline and can alert you on wickets.</span></p>
+        <div class="install-actions"><button type="button" class="btn btn-small" id="installBtn">Install</button><button type="button" class="link" id="installDismiss">Not now</button></div>
+      </div>
       <div id="summaries"></div>
       <h2 class="sr-only">Ball by ball</h2>
       <div class="feed-tools">
@@ -91,6 +113,7 @@
     </section>
 
     <section id="panel-card" role="tabpanel" aria-labelledby="tab-card" class="panel" hidden>
+      <h2 class="sr-only">Scorecard</h2>
       <div id="scorecard"></div>
     </section>
 
@@ -104,19 +127,22 @@
 
     <section id="panel-leaders" role="tabpanel" aria-labelledby="tab-leaders" class="panel" hidden>
       <h2>Leaderboard</h2>
-      <div id="leaderboard"></div>
+      <div id="leaderboard"><div class="skeleton-list" aria-hidden="true"><div></div><div></div><div></div></div></div>
     </section>
 
     <section id="panel-chat" role="tabpanel" aria-labelledby="tab-chat" class="panel panel-chat" hidden>
       <h2 class="sr-only">Fan chat</h2>
-      <ol id="chatList" class="chat" aria-live="polite" aria-relevant="additions" aria-label="Chat messages"></ol>
+      <div class="chat-wrap">
+        <ol id="chatList" class="chat" aria-live="polite" aria-relevant="additions" aria-label="Chat messages"></ol>
+        <button type="button" id="chatJump" class="chat-jump" hidden>New messages ↓</button>
+      </div>
       <p id="chatEmpty" class="empty" hidden>No messages yet. Say hello!</p>
       <form id="chatForm" class="composer" novalidate>
         <label for="chatInput" class="sr-only">Message</label>
-        <input id="chatInput" maxlength="280" autocomplete="off" placeholder="Cheer your team…" required>
+        <input id="chatInput" maxlength="280" autocomplete="off" enterkeyhint="send" placeholder="Cheer your team…" aria-describedby="chatCount" required>
         <button class="btn" type="submit">Send</button>
       </form>
-      <p id="chatError" class="form-error" role="alert"></p>
+      <div class="composer-meta"><p id="chatError" class="form-error" role="alert"></p><span id="chatCount" class="counter" aria-live="off">0/280</span></div>
     </section>
 
     <section id="panel-ask" role="tabpanel" aria-labelledby="tab-ask" class="panel" hidden>
@@ -131,7 +157,7 @@
       </div>
       <form id="askForm" class="composer" novalidate>
         <label for="askInput" class="sr-only">Your question</label>
-        <input id="askInput" maxlength="300" autocomplete="off" placeholder="e.g. What's the run rate?" required>
+        <input id="askInput" maxlength="300" autocomplete="off" enterkeyhint="search" placeholder="e.g. What's the run rate?" required>
         <button id="micBtn" class="icon-btn" type="button" title="Ask by voice" hidden>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.9V21h2v-2.1A7 7 0 0 0 19 12Z" fill="currentColor"/></svg>
           <span class="sr-only">Ask by voice</span>
@@ -148,15 +174,20 @@
       <p class="muted" id="authHint">Sign in to predict and chat.</p>
       <div class="field" id="nameField" hidden>
         <label for="authName">Name</label>
-        <input id="authName" autocomplete="nickname" maxlength="40">
+        <input id="authName" autocomplete="nickname" maxlength="40" aria-describedby="authNameHint">
+        <small id="authNameHint" class="hint">Shown on the leaderboard and in chat.</small>
       </div>
       <div class="field">
         <label for="authEmail">Email</label>
-        <input id="authEmail" type="email" autocomplete="email" required>
+        <input id="authEmail" type="email" autocomplete="email" autocapitalize="off" spellcheck="false" inputmode="email" required>
       </div>
       <div class="field">
         <label for="authPassword">Password</label>
-        <input id="authPassword" type="password" autocomplete="current-password" minlength="8" required>
+        <div class="pw-wrap">
+          <input id="authPassword" type="password" autocomplete="current-password" minlength="8" maxlength="128" aria-describedby="authPwHint" required>
+          <button type="button" id="pwToggle" class="pw-toggle" aria-pressed="false">Show</button>
+        </div>
+        <small id="authPwHint" class="hint">At least 8 characters.</small>
       </div>
       <p id="authError" class="form-error" role="alert"></p>
       <div class="dialog-actions">
