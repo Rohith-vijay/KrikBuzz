@@ -1,0 +1,32 @@
+# G1: two app instances behind nginx, fanned out through Redis pub/sub.
+#   docker compose up --build      ->  http://localhost:8080
+# Each instance runs its own WebSocket hub. Exactly one (the Redis lock holder)
+# runs the simulator; every ball is published to Redis and pushed by both hubs.
+services:
+  redis:
+    image: redis:7-alpine
+  app1:
+    build: .
+    environment: &env
+      REDIS_URL: redis://redis:6379
+      JWT_SECRET: ${JWT_SECRET:-dev-only-change-me}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-admin12345}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      INSTANCE_ID: app1
+    volumes: [data:/data]
+    depends_on: [redis]
+  app2:
+    build: .
+    environment:
+      <<: *env
+      INSTANCE_ID: app2
+    volumes: [data:/data]
+    depends_on: [redis]
+  lb:
+    image: nginx:1.27-alpine
+    ports: ["8080:80"]
+    volumes: ["./deploy/nginx.conf:/etc/nginx/conf.d/default.conf:ro"]
+    depends_on: [app1, app2]
+volumes:
+  data:
