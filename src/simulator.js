@@ -61,7 +61,9 @@ export class Simulator {
     this.schedule();
   }
   setSpeed(ms) {
-    this.intervalMs = Math.max(100, Math.min(3000, ms));
+    const n = Number(ms);
+    if (!Number.isFinite(n)) return;
+    this.intervalMs = Math.max(100, Math.min(3000, Math.round(n)));
     this.nextAt = Date.now() + this.intervalMs;
     this.schedule();
   }
@@ -80,7 +82,16 @@ export class Simulator {
     const result = advance(this.state, d);
     const ball = { ...d, matchId: this.matchId, seq: this.seq + 1, ts: Date.now(), runs: d.batRuns + d.extras };
 
-    const scored = this.store.recordBall(ball, result);
+    let scored;
+    try {
+      scored = this.store.recordBall(ball, result);
+    } catch (e) {
+      // e.g. a second leader wrote this seq during a failover, or the disk hiccuped:
+      // nothing was committed (one transaction), so resync from the database and carry on.
+      this.log.warn?.(`simulator ${this.matchId}: write failed at seq ${ball.seq} (${e.message}); resyncing from DB`);
+      this.init();
+      throw e;
+    }
     this.seq = ball.seq;
     this.state = result.state;
     this.ballsBowled++;

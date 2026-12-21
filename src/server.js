@@ -79,7 +79,9 @@ export async function startServer(overrides = {}) {
 
   const close = async () => {
     clearInterval(leaderTimer);
+    const wasLeader = sims.leader;
     sims.stopAll();
+    if (wasLeader) await bus.releaseLeadership().catch(() => {});
     hub.close();
     await new Promise((r) => server.close(r));
     await bus.close();

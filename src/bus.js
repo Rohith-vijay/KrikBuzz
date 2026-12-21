@@ -20,6 +20,7 @@ export class LocalBus extends EventEmitter {
     this.emit('message', matchId, msg);
   }
   async acquireLeadership() { return true; }
+  async releaseLeadership() {}
   async close() {}
 }
 
@@ -63,6 +64,12 @@ export class RedisBus extends EventEmitter {
     return false;
   }
 
+  /** On graceful shutdown hand the simulator over immediately instead of after the TTL. */
+  async releaseLeadership(key = 'krikbuzz:simulator-leader') {
+    const holder = await this.pub.get(key);
+    if (holder === this.instanceId) await this.pub.del(key);
+  }
+
   /** Sliding-window rate limit shared across instances. */
   async hit(key, limit, windowMs) {
     const now = Date.now();
@@ -75,7 +82,7 @@ export class RedisBus extends EventEmitter {
       .pexpire(k, windowMs)
       .exec();
     const count = res[1][1];
-    return { allowed: count < limit, count: count + 1 };
+    return { allowed: count < limit, count: count + 1, retryAfterMs: count < limit ? 0 : windowMs };
   }
 
   async close() {

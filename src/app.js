@@ -1,4 +1,5 @@
 import express from 'express';
+import compression from 'compression';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BUCKETS } from './cricket/scoreboard.js';
@@ -9,12 +10,20 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const EMAIL_RE = /^[^\s@]{1,64}@[^\s@]{1,190}\.[^\s@]{2,}$/;
 
 const bad = (res, status, error, extra = {}) => res.status(status).json({ error, ...extra });
+// strip control / zero-width / bidi-override characters and collapse whitespace
+const clean = (v) => String(v ?? '')
+  .normalize('NFC')
+  .replace(/[\u0000-\u001F\u007F-\u009F\u200B-\u200F\u2028-\u202E\u2060-\u206F\uFEFF]/g, ' ')
+  .replace(/\s+/g, ' ')
+  .trim();
+const SIM_ACTIONS = new Set(['start', 'pause', 'resume', 'stop', 'step', 'speed', 'status']);
 const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 
 export function createApp({ cfg, store, bus, auth, llm, sims, push, limiter, hub, startedAt = Date.now() }) {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
+  app.use(compression({ threshold: 1024 }));
   app.use(express.json({ limit: '16kb' }));
   app.use((req, res, next) => {
     res.set({
@@ -59,7 +68,7 @@ export function createApp({ cfg, store, bus, auth, llm, sims, push, limiter, hub
   app.post('/api/auth/signup', limit('signup', cfg.authLimitPerMin, 60_000, byIp), wrap(async (req, res) => {
     const email = String(req.body?.email || '').trim().toLowerCase();
     const password = String(req.body?.password || '');
-    const name = String(req.body?.name || '').trim().replace(/\s+/g, ' ');
+    const name = clean(req.body?.name);
     if (!EMAIL_RE.test(email)) return bad(res, 400, 'A valid email is required');
     if (password.length < 8 || password.length > 128) return bad(res, 400, 'Password must be 8-128 characters');
     if (!name || name.length > 40) return bad(res, 400, 'Name must be 1-40 characters');
@@ -103,7 +112,7 @@ export function createApp({ cfg, store, bus, auth, llm, sims, push, limiter, hub
       firstSeq: c.balls[0]?.seq ?? null,
       score: store.score(req.match.id),
       scorecard: c.card,
-      predictions: predictionWindow(pos),
+      predictions: predictionWindow(pos, req.match.id),
       summaries: store.summaries(req.match.id, c.game),
       previousResult: store.previousResult(req.match.id, c.game),
     });
@@ -118,11 +127,13 @@ export function createApp({ cfg, store, bus, auth, llm, sims, push, limiter, hub
   });
 
   // ---------------- predictions ----------------
-  function predictionWindow(pos) {
+  function predictionWindow(pos, matchId) {
     // overs fans can still predict in the innings being bowled, plus the next innings' first over
     const open = [];
     if (pos.lastOverStarted < pos.overs) open.push({ game: pos.game, innings: pos.innings, over: pos.lastOverStarted + 1 });
     if (pos.innings === 1) open.push({ game: pos.game, innings: 2, over: 1 });
+    // what other fans picked so far (the "fan split")
+    for (const o of open) o.distribution = store.distribution(matchId, o.game, o.innings, o.over);
     return { game: pos.game, currentInnings: pos.innings, currentOver: pos.lastOverStarted || null, open, buckets: BUCKETS };
   }
 
@@ -136,17 +147,17 @@ export function createApp({ cfg, store, bus, auth, llm, sims, push, limiter, hub
     if (!Number.isInteger(over) || over < 1 || over > m.overs) return bad(res, 400, `over must be an integer from 1 to ${m.overs}`);
 
     const pos = store.livePosition(m.id);
-    const window = predictionWindow(pos);
+    const win = predictionWindow(pos, m.id);
     if (innings < pos.innings || (innings === pos.innings && over <= pos.lastOverStarted)) {
-      return bad(res, 423, 'Predictions for this over are locked: the over has started.', { code: 'locked', window });
+      return bad(res, 423, 'Predictions for this over are locked: the over has started.', { code: 'locked', window: win });
     }
     // "before each over, predict the next over": only the upcoming over(s) are open
-    if (!window.open.some((o) => o.innings === innings && o.over === over)) {
-      return bad(res, 400, 'Predictions are open only for the next over.', { code: 'not_open', window });
+    if (!win.open.some((o) => o.innings === innings && o.over === over)) {
+      return bad(res, 400, 'Predictions are open only for the next over.', { code: 'not_open', window: win });
     }
     try {
       const prediction = store.createPrediction({ matchId: m.id, userId: req.user.id, game: pos.game, innings, over, bucket });
-      res.status(201).json({ prediction });
+      res.status(201).json({ prediction, distribution: store.distribution(m.id, pos.game, innings, over) });
     } catch (e) {
       if (e.status) return bad(res, e.status, e.message, { code: e.code });
       throw e;
@@ -154,20 +165,25 @@ export function createApp({ cfg, store, bus, auth, llm, sims, push, limiter, hub
   });
 
   app.get('/api/matches/:id/predictions/me', auth.required, matchParam, (req, res) => {
-    res.json({ predictions: store.myPredictions(req.match.id, req.user.id), window: predictionWindow(store.livePosition(req.match.id)) });
+    res.json({ predictions: store.myPredictions(req.match.id, req.user.id), window: predictionWindow(store.livePosition(req.match.id), req.match.id) });
   });
 
-  app.get('/api/matches/:id/leaderboard', matchParam, (req, res) => {
-    res.json({ leaderboard: store.leaderboard(req.match.id, Math.min(100, Number(req.query.limit) || 50)) });
+  app.get('/api/matches/:id/leaderboard', auth.optional, matchParam, (req, res) => {
+    const limitN = Math.min(100, Math.max(1, Number.parseInt(req.query.limit, 10) || 50));
+    const leaderboard = store.leaderboard(req.match.id, limitN);
+    // signed-in fans always see their own rank, even outside the top N
+    const me = req.user ? store.leaderboardRank(req.match.id, req.user.id) : undefined;
+    res.json({ leaderboard, ...(req.user ? { me } : {}) });
   });
 
   // ---------------- chat ----------------
   app.get('/api/matches/:id/chat', matchParam, (req, res) => {
-    res.json({ messages: store.chatHistory(req.match.id, Math.min(200, Number(req.query.limit) || 50)) });
+    res.json({ messages: store.chatHistory(req.match.id, Math.min(200, Math.max(1, Number.parseInt(req.query.limit, 10) || 50))) });
   });
 
   app.post('/api/matches/:id/chat', auth.required, matchParam, wrap(async (req, res) => {
-    const text = String(req.body?.text ?? '').trim();
+    if (typeof req.body?.text !== 'string') return bad(res, 400, 'Message text is required');
+    const text = clean(req.body.text);
     if (!text) return bad(res, 400, 'Message text is required');
     if (text.length > 280) return bad(res, 400, 'Messages are limited to 280 characters');
 
@@ -187,8 +203,8 @@ export function createApp({ cfg, store, bus, auth, llm, sims, push, limiter, hub
 
   // ---------------- ask the match ----------------
   app.post('/api/matches/:id/ask', auth.optional, matchParam, limit('ask', 20, 60_000, (req) => req.user?.id || req.ip), wrap(async (req, res) => {
-    const question = String(req.body?.question ?? '').trim();
-    if (!question) return bad(res, 400, 'question is required');
+    const question = clean(req.body?.question);
+    if (!/[\p{L}\p{N}]/u.test(question)) return bad(res, 400, 'question is required');
     if (question.length > 300) return bad(res, 400, 'Questions are limited to 300 characters');
     const c = store.card(req.match.id);
     const out = await askMatch({ question, card: c.card, meta: c.meta, prevResult: store.previousResult(req.match.id, c.game), llm });
@@ -200,12 +216,19 @@ export function createApp({ cfg, store, bus, auth, llm, sims, push, limiter, hub
     const id = req.params.id;
     if (!/^[a-z0-9-]{1,40}$/i.test(id)) return bad(res, 400, 'Invalid match id');
     const action = String(req.body?.action || 'start');
+    if (!SIM_ACTIONS.has(action)) return bad(res, 400, `action must be one of ${[...SIM_ACTIONS].join(', ')}`);
+    const rawInterval = req.body?.intervalMs;
+    if (rawInterval !== undefined && rawInterval !== null) {
+      const iv = Number(rawInterval);
+      if (!Number.isInteger(iv) || iv < 100 || iv > 3000) return bad(res, 400, 'intervalMs must be an integer from 100 to 3000');
+    }
+    if (action === 'speed' && (rawInterval === undefined || rawInterval === null)) return bad(res, 400, 'speed needs intervalMs');
     if (!store.match(id)) {
       if (action !== 'start') return bad(res, 404, 'Match not found');
       const overs = Math.min(20, Math.max(1, Number(req.body?.overs) || cfg.matchOvers));
-      store.ensureMatch({ id, title: String(req.body?.title || `Match ${id}`).slice(0, 80), teamA: 'Deccan Dynamos', teamB: 'Northern Strikers', overs });
+      store.ensureMatch({ id, title: (clean(req.body?.title) || `Match ${id}`).slice(0, 80), teamA: 'Deccan Dynamos', teamB: 'Northern Strikers', overs });
     }
-    const body = { action, intervalMs: req.body?.intervalMs };
+    const body = { action, intervalMs: rawInterval == null ? undefined : Number(rawInterval) };
     if (!sims.leader) {
       // another instance runs the simulators: forward over the bus
       await bus.publish(id, { type: 'control', ...body, from: cfg.instanceId });

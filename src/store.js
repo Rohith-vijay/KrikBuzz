@@ -10,6 +10,8 @@ export class Store {
   constructor(db) {
     this.db = db;
     this.cards = new Map(); // matchId -> { game, lastSeq, balls[], card }
+    this.prevResults = new Map(); // `${matchId}:${game}` -> result string (immutable once a game is over)
+    this.lbCache = new Map(); // matchId -> { key, rows } invalidated whenever a new ball lands
     const p = (sql) => db.prepare(sql);
     this.q = {
       userByEmail: p('SELECT * FROM users WHERE email = ?'),
@@ -43,6 +45,14 @@ export class Store {
       voidStale: p(`UPDATE predictions SET status = 'void' WHERE match_id = ? AND status = 'open'
         AND (game < ? OR (game = ? AND innings < ?) OR (game = ? AND innings = ? AND over_no < ?))`),
       voidRestOfInnings: p(`UPDATE predictions SET status = 'void' WHERE match_id = ? AND status = 'open' AND game = ? AND innings = ?`),
+      distribution: p(`SELECT bucket, COUNT(*) AS n FROM predictions WHERE match_id = ? AND game = ? AND innings = ? AND over_no = ? GROUP BY bucket`),
+      leaderboardRank: p(`SELECT * FROM (
+          SELECT u.id AS user_id, u.name, SUM(p.points) AS points, COUNT(*) AS scored,
+            SUM(CASE WHEN p.points = 10 THEN 1 ELSE 0 END) AS exact,
+            ROW_NUMBER() OVER (ORDER BY SUM(p.points) DESC, SUM(CASE WHEN p.points = 10 THEN 1 ELSE 0 END) DESC, MAX(p.id) ASC) AS rank
+          FROM predictions p JOIN users u ON u.id = p.user_id
+          WHERE p.match_id = ? AND p.status = 'scored' GROUP BY u.id
+        ) WHERE user_id = ?`),
       myPredictions: p(`SELECT * FROM predictions WHERE match_id = ? AND user_id = ? ORDER BY id DESC LIMIT ?`),
       leaderboard: p(`SELECT u.id AS user_id, u.name, SUM(p.points) AS points, COUNT(*) AS scored,
           SUM(CASE WHEN p.points = 10 THEN 1 ELSE 0 END) AS exact, MAX(p.id) AS last_id
@@ -164,11 +174,16 @@ export class Store {
 
   previousResult(matchId, game) {
     if (game <= 1) return null;
+    const ck = `${matchId}:${game}`;
+    if (this.prevResults.has(ck)) return this.prevResults.get(ck);
     const meta = this.match(matchId);
     const balls = this.gameBalls(matchId, game - 1);
     if (!balls.length) return null;
     const card = buildScorecard(balls, meta);
-    return card.result || 'previous game was not completed';
+    const result = card.result || 'previous game was not completed';
+    this.prevResults.set(ck, result);
+    if (this.prevResults.size > 100) this.prevResults.delete(this.prevResults.keys().next().value);
+    return result;
   }
 
   // ---------- predictions ----------
@@ -198,9 +213,29 @@ export class Store {
   }
 
   leaderboard(matchId, limit = 50) {
-    return this.q.leaderboard.all(matchId, limit).map((r, i) => ({
+    // the board only changes when an over is scored, i.e. when a ball lands: cache by (maxSeq, limit)
+    const key = `${this.maxSeq(matchId)}:${limit}`;
+    const hit = this.lbCache.get(matchId);
+    if (hit?.key === key) return hit.rows;
+    const rows = this.q.leaderboard.all(matchId, limit).map((r, i) => ({
       rank: i + 1, userId: r.user_id, name: r.name, points: r.points, predictions: r.scored, exact: r.exact,
     }));
+    this.lbCache.set(matchId, { key, rows });
+    return rows;
+  }
+
+  /** The fan's own row (same ordering as the board), or a zero row if nothing scored yet. */
+  leaderboardRank(matchId, userId) {
+    const r = this.q.leaderboardRank.get(matchId, userId);
+    if (!r) return { rank: null, userId, points: 0, predictions: 0, exact: 0 };
+    return { rank: r.rank, userId: r.user_id, name: r.name, points: r.points, predictions: r.scored, exact: r.exact };
+  }
+
+  /** How many fans picked each bucket for one over. */
+  distribution(matchId, game, innings, over) {
+    const out = { '0-5': 0, '6-10': 0, '11+': 0, total: 0 };
+    for (const r of this.q.distribution.all(matchId, game, innings, over)) { out[r.bucket] = r.n; out.total += r.n; }
+    return out;
   }
 
   // ---------- chat ----------

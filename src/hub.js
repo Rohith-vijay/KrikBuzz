@@ -3,6 +3,7 @@ import { WebSocketServer } from 'ws';
 const MAX_BUFFERED = 2 * 1024 * 1024; // a fan this far behind is dropped and replays on reconnect
 const REPLAY_PAGE = 500;
 const INTERNAL = new Set(['control']);
+const RECENT_MAX = 1500; // last N balls per match kept in memory for cheap reconnect replay
 
 /**
  * WebSocket hub: /ws?matchId=<id>&since=<seq>
@@ -18,6 +19,10 @@ const INTERNAL = new Set(['control']);
  *
  * Each live event is JSON-serialised once and the same string is written to
  * every socket in the room.
+ *
+ * Reconnect storms: the last RECENT_MAX balls of each match are kept in memory
+ * (a contiguous window, filled from the bus), so most replays never touch the
+ * database. Older `since` values fall back to paged DB reads.
  */
 export class Hub {
   constructor({ server, store, bus, logger = console }) {
@@ -25,7 +30,8 @@ export class Hub {
     this.bus = bus;
     this.log = logger;
     this.rooms = new Map(); // matchId -> Set<ws>
-    this.stats = { connections: 0, peak: 0, sent: 0, dropped: 0 };
+    this.recent = new Map(); // matchId -> ball messages, contiguous by seq
+    this.stats = { connections: 0, peak: 0, sent: 0, dropped: 0, replayMemory: 0, replayDb: 0 };
     this.wss = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: 4096 });
 
     server.on('upgrade', (req, socket, head) => {
@@ -43,6 +49,12 @@ export class Hub {
         ws.ping();
       }
     }, 25_000);
+
+    // app-level heartbeat: lets clients tell "quiet match" (paused, innings break) from "dead socket"
+    this.beat = setInterval(() => {
+      const str = JSON.stringify({ type: 'heartbeat', ts: Date.now() });
+      for (const room of this.rooms.values()) for (const ws of room) if (!ws.syncing) this.send(ws, str);
+    }, 10_000);
   }
 
   async onConnect(ws, url) {
@@ -77,7 +89,18 @@ export class Hub {
     this.send(ws, JSON.stringify({ type: 'hello', matchId, lastSeq, since, replaying: replay && since < lastSeq, score: this.store.score(matchId), ts: Date.now() }));
 
     try {
-      // 2. replay from the database, page by page
+      // 2a. replay from memory when the window covers `since`
+      const ring = this.recent.get(matchId);
+      if (replay && ring?.length && since >= ring[0].seq - 1) {
+        for (const b of ring) {
+          if (b.seq <= since) continue;
+          this.send(ws, JSON.stringify({ ...b, replay: true }));
+          ws.lastSent = b.seq;
+        }
+        this.stats.replayMemory++;
+      } else if (replay) this.stats.replayDb++;
+      // 2b. otherwise (or for anything newer committed but not yet published) page through the database
+      if (replay) since = Math.max(since, ws.lastSent);
       while (replay && ws.readyState === ws.OPEN) {
         const page = this.store.ballsSince(matchId, since, REPLAY_PAGE);
         for (const b of page) this.send(ws, JSON.stringify({ type: 'ball', ...b, replay: true }));
@@ -109,8 +132,23 @@ export class Hub {
     if (room?.delete(ws)) this.stats.connections--;
   }
 
+  remember(matchId, msg) {
+    let ring = this.recent.get(matchId);
+    if (!ring) this.recent.set(matchId, (ring = []));
+    if (msg.type === 'ball') {
+      // keep the window contiguous; a gap (e.g. a Redis blip) restarts it
+      if (ring.length && msg.seq !== ring[ring.length - 1].seq + 1) ring.length = 0;
+      ring.push(msg);
+      if (ring.length > RECENT_MAX) ring.splice(0, ring.length - RECENT_MAX);
+    } else if (msg.type === 'commentary' && ring.length) {
+      const b = ring[msg.seq - ring[0].seq];
+      if (b && b.seq === msg.seq) ring[msg.seq - ring[0].seq] = { ...b, commentary: msg.text };
+    }
+  }
+
   broadcast(matchId, msg) {
     if (INTERNAL.has(msg.type)) return;
+    if (msg.type === 'ball' || msg.type === 'commentary') this.remember(matchId, msg);
     const room = this.rooms.get(matchId);
     if (!room || !room.size) return;
     const str = JSON.stringify(msg);
@@ -141,6 +179,7 @@ export class Hub {
 
   close() {
     clearInterval(this.heartbeat);
+    clearInterval(this.beat);
     for (const ws of this.wss.clients) ws.terminate();
     this.wss.close();
   }
