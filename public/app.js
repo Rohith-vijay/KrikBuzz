@@ -26,6 +26,10 @@ const S = {
   leaderboard: [],
   chatUnread: 0,
   tab: 'live',
+  disconnectedAt: 0,
+  lbMe: null,
+  split: {},          // `${game}:${innings}:${over}` -> bucket counts (fan split)
+  cardDirty: true,
 };
 
 // ---------------------------------------------------------------- api
@@ -71,6 +75,7 @@ function selectTab(tab, focus = false) {
   if (focus) tab.focus();
   if (S.tab === 'chat') { S.chatUnread = 0; renderBadge(); scrollChat(); }
   if (S.tab === 'leaders') loadLeaderboard();
+  if (S.tab === 'card' && S.cardDirty) renderScorecard();
   if (S.tab === 'predict') loadMyPredictions();
 }
 tabs.forEach((t, i) => {
@@ -90,10 +95,11 @@ function setAuth(token, user) {
   else { localStorage.removeItem('kb:token'); localStorage.removeItem('kb:user'); }
   renderAccount();
   renderPredict();
+  renderAdmin();
 }
 function renderAccount() {
   const b = $('accountBtn');
-  b.textContent = S.user ? `${S.user.name.split(' ')[0]} · Sign out` : 'Sign in';
+  b.innerHTML = S.user ? `<span class="acct-name">${esc(S.user.name.split(' ')[0])} · </span>Sign out` : 'Sign in';
   b.setAttribute('aria-label', S.user ? `Signed in as ${S.user.name}. Sign out` : 'Sign in');
 }
 let authMode = 'login';
@@ -160,7 +166,9 @@ async function loadInitial() {
     const first = m.firstSeq ? m.firstSeq - 1 : m.lastSeq;
     const { balls } = await api(`/api/matches/${encodeURIComponent(MATCH)}/balls?since=${first}`);
     S.balls = balls;
+    feedState.game = null; // force a full feed rebuild
     S.game = balls.length ? balls[balls.length - 1].game : m.scorecard.game;
+    for (const o of m.predictions?.open || []) S.split[`${o.game}:${o.innings}:${o.over}`] = o.distribution;
     S.lastSeq = balls.length ? balls[balls.length - 1].seq : m.lastSeq;
     S.prevResult = m.previousResult;
     saveCache();
@@ -190,7 +198,7 @@ function onBall(b, { live }) {
   S.lastSeq = b.seq;
   if (live && !S.catchingUp) {
     renderAll(b);
-    if (b.isWicket) { toast(`WICKET! ${b.playerOut} (${b.wicketKind})`, 'wicket'); announce(`Wicket! ${b.playerOut} is out, ${b.wicketKind}. ${scoreSpeech()}`); }
+    if (b.isWicket) { toast(`WICKET! ${b.playerOut} (${b.wicketKind})`, 'wicket'); if (!document.hidden) navigator.vibrate?.([90, 50, 90]); announce(`Wicket! ${b.playerOut} is out, ${b.wicketKind}. ${scoreSpeech()}`); }
     else if ($('announceAll').checked || b.batRuns >= 4) announce(`${b.batRuns === 6 ? 'Six!' : b.batRuns === 4 ? 'Four!' : ballLabel(b)} ${scoreSpeech()}`);
   }
 }
@@ -214,7 +222,15 @@ function connect() {
     try { m = JSON.parse(ev.data); } catch { return; }
     switch (m.type) {
       case 'hello':
+        if (m.lastSeq < S.lastSeq) {
+          // the server's history is behind ours (database was reset): start over from the server's state
+          S.lastSeq = 0; S.balls = []; S.game = null;
+          ws.close();
+          loadInitial().catch(() => {});
+          return;
+        }
         S.retry = 0;
+        S.disconnectedAt = 0;
         S.catchingUp = m.replaying;
         setConn(m.replaying ? 'connecting' : 'live', m.replaying ? `Catching up ${m.lastSeq - m.since} balls…` : 'Live');
         $('offline').hidden = true;
@@ -234,19 +250,30 @@ function connect() {
   };
   ws.onclose = () => {
     if (S.ws !== ws) return;
+    if (!S.disconnectedAt) S.disconnectedAt = Date.now();
     setConn('down', navigator.onLine ? 'Reconnecting…' : 'Offline');
     const delay = Math.min(10_000, 500 * 2 ** S.retry) * (0.7 + Math.random() * 0.6);
     S.retry++;
-    connect.timer = setTimeout(connect, delay);
+    connect.timer = setTimeout(reconnect, delay);
   };
 }
-// a silent connection (no ball for 12s while balls come every ~3s) is treated as dead
+
+// Away for a long time (phone in a pocket)? Re-fetch just the current game over REST
+// instead of replaying hundreds of balls one message at a time, then resume with ?since.
+async function reconnect() {
+  if (S.ws && S.ws.readyState <= 1) return;
+  if (S.disconnectedAt && Date.now() - S.disconnectedAt > 60_000 && navigator.onLine) {
+    try { await loadInitial(); S.disconnectedAt = 0; } catch { /* fall back to a plain replay */ }
+  }
+  connect();
+}
+// the server sends a heartbeat every 10 s even when no ball is bowled; 25 s of silence = dead socket
 setInterval(() => {
-  if (S.ws?.readyState === 1 && S.lastMsgAt && Date.now() - S.lastMsgAt > 12_000) S.ws.close();
+  if (S.ws?.readyState === 1 && S.lastMsgAt && Date.now() - S.lastMsgAt > 25_000) S.ws.close();
 }, 4000);
-window.addEventListener('online', () => { S.retry = 0; connect(); });
+window.addEventListener('online', () => { S.retry = 0; reconnect(); });
 window.addEventListener('offline', () => { setConn('down', 'Offline'); $('offline').hidden = false; });
-document.addEventListener('visibilitychange', () => { if (!document.hidden) connect(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) reconnect(); });
 
 function setConn(kind, text) {
   const el = $('conn');
@@ -267,7 +294,7 @@ function renderAll(newBall) {
     renderHero();
     renderFeed(new Set(pendingNew));
     pendingNew = [];
-    renderScorecard();
+    if (S.tab === 'card') renderScorecard(); else S.cardDirty = true;
     renderPredict();
     renderSummaries();
   });
@@ -315,7 +342,7 @@ function renderHero() {
   if (!inn.complete && inn.striker) {
     const bat = (n) => inn.batting.find((b) => b.name === n);
     const s = bat(inn.striker); const ns = bat(inn.nonStriker);
-    $('batters').innerHTML = [s && `<span class="striker" title="on strike">${esc(s.name)} <b>${s.runs}</b> (${s.balls})</span>`, ns && `<span>${esc(ns.name)} <b>${ns.runs}</b> (${ns.balls})</span>`].filter(Boolean).join('');
+    $('batters').innerHTML = [s && `<span class="striker">${esc(s.name)} <b>${s.runs}</b> (${s.balls})<span class="sr-only"> on strike</span></span>`, ns && `<span>${esc(ns.name)} <b>${ns.runs}</b> (${ns.balls})</span>`].filter(Boolean).join('');
     const bw = inn.bowling.find((b) => b.name === inn.bowler);
     $('bowlerLine').textContent = bw ? `${bw.name} ${bw.wickets}-${bw.runs} (${bw.overs})` : '';
   } else {
@@ -336,22 +363,42 @@ function feedItem(b, isNew) {
     <p class="txt ${text ? '' : 'pending'}">${text ? esc(text) : 'Commentary loading…'}</p></div></li>`;
 }
 
+const feedState = { game: null, topSeq: 0 };
+const FEED_MAX = 150;
+function overBreak(b) {
+  const runs = S.card?.innings[b.innings - 1]?.overRuns[b.over];
+  return `<li class="over-break">End of over ${b.over}${runs != null ? ` · ${runs} run${runs === 1 ? '' : 's'}` : ''}</li>`;
+}
+// Newest first. A live ball only prepends its own row: the other ~150 rows are
+// never rebuilt, so a ball costs one small DOM insert instead of a full re-render.
 function renderFeed(newSeqs) {
   $('feedLoading').hidden = true;
-  const balls = S.balls.slice(-150);
-  $('feedEmpty').hidden = balls.length > 0;
-  const html = [];
-  for (let i = balls.length - 1; i >= 0; i--) {
-    const b = balls[i];
-    const next = balls[i + 1];
-    if (next && (next.over !== b.over || next.innings !== b.innings)) {
-      const inn = S.card.innings[b.innings - 1];
-      const runs = inn?.overRuns[b.over];
-      html.push(`<li class="over-break">End of over ${b.over}${runs != null ? ` · ${runs} run${runs === 1 ? '' : 's'}` : ''}</li>`);
+  const feed = $('feed');
+  $('feedEmpty').hidden = S.balls.length > 0;
+  const idx = feedState.game === S.game ? S.balls.findLastIndex((b) => b.seq === feedState.topSeq) : -1;
+  if (idx >= 0 && S.balls.length - idx - 1 <= 24) {
+    const parts = [];
+    for (let i = S.balls.length - 1; i > idx; i--) {
+      const b = S.balls[i];
+      const prev = S.balls[i - 1];
+      parts.push(feedItem(b, newSeqs.has(b.seq)));
+      if (prev && (prev.over !== b.over || prev.innings !== b.innings)) parts.push(overBreak(prev));
     }
-    html.push(feedItem(b, newSeqs.has(b.seq)));
+    if (parts.length) feed.insertAdjacentHTML('afterbegin', parts.join(''));
+    while (feed.children.length > FEED_MAX + 20) feed.lastElementChild.remove();
+  } else {
+    const balls = S.balls.slice(-FEED_MAX);
+    const html = [];
+    for (let i = balls.length - 1; i >= 0; i--) {
+      const b = balls[i];
+      const next = balls[i + 1];
+      if (next && (next.over !== b.over || next.innings !== b.innings)) html.push(overBreak(b));
+      html.push(feedItem(b, newSeqs.has(b.seq)));
+    }
+    feed.innerHTML = html.join('');
   }
-  $('feed').innerHTML = html.join('');
+  feedState.game = S.game;
+  feedState.topSeq = S.balls.at(-1)?.seq || 0;
 }
 
 function onCommentary(m) {
@@ -380,12 +427,34 @@ function renderSummaries() {
 }
 
 // ---------------------------------------------------------------- scorecard
+function overChart(inn) {
+  const overs = S.meta.overs;
+  const wk = new Map();
+  for (const b of S.balls) if (b.innings === inn.innings && b.isWicket) wk.set(b.over, (wk.get(b.over) || 0) + 1);
+  const max = Math.max(12, ...Object.values(inn.overRuns));
+  const bars = Array.from({ length: overs }, (_, i) => {
+    const o = i + 1;
+    const r = inn.overRuns[o];
+    const h = r == null ? 0 : Math.max(4, Math.round((r / max) * 100));
+    const w = wk.get(o) || 0;
+    return `<div class="bar-col" title="Over ${o}: ${r ?? '-'} runs${w ? `, ${w} wkt` : ''}">
+      <span class="bar-w">${'●'.repeat(w)}</span>
+      <span class="bar ${r == null ? 'empty' : r >= 12 ? 'hot' : ''}" style="height:${h}%"></span>
+      <span class="bar-x">${o}</span></div>`;
+  }).join('');
+  const summary = Object.entries(inn.overRuns).map(([o, r]) => `over ${o}: ${r}`).join(', ');
+  return `<figure class="chart" role="img" aria-label="Runs per over, ${esc(inn.battingTeam)}. ${summary}">
+    <figcaption>Runs per over <span class="muted">(● = wicket)</span></figcaption><div class="bars">${bars}</div></figure>`;
+}
+
 function renderScorecard() {
+  S.cardDirty = false;
   const c = S.card;
   if (!c || !c.innings.length) { $('scorecard').innerHTML = '<p class="empty">The scorecard appears after the first ball.</p>'; return; }
   $('scorecard').innerHTML = c.innings.map((inn) => `
     <section class="inn" aria-label="Innings ${inn.innings}: ${esc(inn.battingTeam)}">
       <h3><span>${esc(inn.battingTeam)}</span><span>${inn.runs}/${inn.wickets} (${inn.overs})</span></h3>
+      ${overChart(inn)}
       <div class="table-wrap"><table>
         <caption class="sr-only">Batting, ${esc(inn.battingTeam)}</caption>
         <thead><tr><th scope="col">Batter</th><th scope="col">R</th><th scope="col">B</th><th scope="col">4s</th><th scope="col">6s</th><th scope="col">SR</th></tr></thead>
@@ -423,6 +492,14 @@ function nextOpenOver() {
 let selectedBucket = null;
 let lastTarget = '';
 let lastRenderKey = '';
+let lastSplitFetch = '';
+function splitHtml(d, mineBucket) {
+  if (!d || !d.total) return '';
+  return `<div class="split" aria-label="How fans picked"><p class="muted">How ${d.total} fan${d.total === 1 ? '' : 's'} picked</p>${['0-5', '6-10', '11+'].map((b) => {
+    const pct = Math.round((d[b] / d.total) * 100);
+    return `<div class="split-row ${b === mineBucket ? 'mine' : ''}"><span>${b}</span><span class="split-bar"><span style="width:${pct}%"></span></span><span>${pct}%</span></div>`;
+  }).join('')}</div>`;
+}
 // Re-rendered only when something the fan can act on changes, so keyboard focus
 // is never yanked away by an incoming ball; the lock countdown is patched in place.
 function renderPredict(force = false) {
@@ -438,7 +515,8 @@ function renderPredict(force = false) {
   if (key !== lastTarget) { selectedBucket = null; lastTarget = key; }
   const mine = S.myPreds.find((p) => p.game === t.game && p.innings === t.innings && p.over === t.over);
   const lockText = t.ballsToLock == null ? 'Open now' : t.ballsToLock === 0 ? 'Locks with the next ball!' : `Locks in about ${t.ballsToLock} ball${t.ballsToLock === 1 ? '' : 's'}`;
-  const renderKey = `${key}|${mine?.bucket || ''}|${selectedBucket || ''}|${S.user?.id || ''}`;
+  const renderKey = `${key}|${mine?.bucket || ''}|${selectedBucket || ''}|${S.user?.id || ''}|${S.split[key]?.total || 0}`;
+  if (key !== lastSplitFetch && S.user && S.tab === 'predict') { lastSplitFetch = key; loadMyPredictions(); }
   if (!force && renderKey === lastRenderKey) {
     const lt = $('lockText');
     if (lt && lt.textContent !== lockText) lt.textContent = lockText;
@@ -452,7 +530,7 @@ function renderPredict(force = false) {
       ${['0-5', '6-10', '11+'].map((b) => `<button type="button" class="bucket" data-bucket="${b}" aria-pressed="${(mine?.bucket || selectedBucket) === b}" ${mine ? 'disabled' : ''}>${b}<small>runs</small></button>`).join('')}
     </div>
     <p class="form-error" id="predictError" role="alert"></p>
-    ${mine ? `<p>Locked in: <b>${mine.bucket}</b>. Good luck!</p>` : `<button class="btn" id="predictSubmit" type="button" ${selectedBucket ? '' : 'disabled'}>${S.user ? 'Lock prediction' : 'Sign in to predict'}</button>`}`;
+    ${mine ? `<p>Locked in: <b>${mine.bucket}</b>. Good luck!</p>${splitHtml(S.split[key], mine.bucket)}` : `<button class="btn" id="predictSubmit" type="button" ${selectedBucket ? '' : 'disabled'}>${S.user ? 'Lock prediction' : 'Sign in to predict'}</button>`}`;
   box.querySelectorAll('.bucket').forEach((btn) => btn.addEventListener('click', () => {
     selectedBucket = btn.dataset.bucket;
     renderPredict();
@@ -466,16 +544,17 @@ async function submitPrediction(t) {
   const btn = $('predictSubmit');
   btn.disabled = true;
   try {
-    const { prediction } = await api(`/api/matches/${MATCH}/predictions`, { method: 'POST', body: { innings: t.innings, over: t.over, bucket: selectedBucket } });
+    const { prediction, distribution } = await api(`/api/matches/${MATCH}/predictions`, { method: 'POST', body: { innings: t.innings, over: t.over, bucket: selectedBucket } });
     S.myPreds.unshift(prediction);
+    if (distribution) S.split[`${prediction.game}:${prediction.innings}:${prediction.over}`] = distribution;
     toast(`Prediction locked: ${prediction.bucket} in over ${prediction.over}`);
     renderPredict();
     renderMyPredictions();
   } catch (err) {
     const e = $('predictError');
     if (e) e.textContent = err.message;
-    if (err.status === 409) loadMyPredictions();
-    btn.disabled = false;
+    if (err.status === 409 || err.status === 423 || err.data?.code === 'not_open') loadMyPredictions();
+    if (btn.isConnected) btn.disabled = false;
   }
 }
 
@@ -484,6 +563,7 @@ async function loadMyPredictions() {
   try {
     const r = await api(`/api/matches/${MATCH}/predictions/me`);
     S.myPreds = r.predictions;
+    for (const o of r.window?.open || []) S.split[`${o.game}:${o.innings}:${o.over}`] = o.distribution;
     renderMyPredictions();
     renderPredict();
   } catch { /* keep what we have */ }
@@ -500,7 +580,7 @@ function renderMyPredictions() {
 
 function onOverScored(m) {
   S.leaderboard = m.leaderboard;
-  if (S.tab === 'leaders') renderLeaderboard();
+  if (S.tab === 'leaders') { if (S.user) loadLeaderboard(); else renderLeaderboard(); }
   const mine = S.myPreds.find((p) => p.game === m.game && p.innings === m.innings && p.over === m.over && p.status === 'open');
   if (mine) {
     loadMyPredictions().then(() => {
@@ -515,6 +595,7 @@ async function loadLeaderboard() {
   try {
     const r = await api(`/api/matches/${MATCH}/leaderboard`);
     S.leaderboard = r.leaderboard;
+    S.lbMe = r.me || null;
     renderLeaderboard();
   } catch (err) {
     $('leaderboard').innerHTML = `<p class="form-error" role="alert">${esc(err.message)}</p>`;
@@ -522,12 +603,16 @@ async function loadLeaderboard() {
 }
 function renderLeaderboard() {
   const lb = S.leaderboard;
-  if (!lb.length) { $('leaderboard').innerHTML = '<p class="empty">No scored predictions yet. Predict the next over to get on the board.</p>'; return; }
+  const me = S.user && S.lbMe;
+  const meLine = !me ? '' : me.rank == null
+    ? '<p class="card lb-me-card">You\'re not on the board yet. Predict the next over to score.</p>'
+    : lb.some((r) => r.userId === me.userId) ? '' : `<p class="card lb-me-card">Your rank: <b>#${me.rank}</b> · ${me.points} pts · ${me.exact} exact of ${me.predictions}</p>`;
+  if (!lb.length) { $('leaderboard').innerHTML = `<p class="empty">No scored predictions yet. Predict the next over to get on the board.</p>${meLine}`; return; }
   $('leaderboard').innerHTML = `<div class="table-wrap"><table>
     <caption class="sr-only">Prediction leaderboard</caption>
     <thead><tr><th scope="col">#</th><th scope="col" style="text-align:left">Fan</th><th scope="col">Exact</th><th scope="col">Played</th><th scope="col">Points</th></tr></thead>
-    <tbody>${lb.map((r) => `<tr class="${S.user?.id === r.userId ? 'lb-me' : ''}"><td style="text-align:left">${r.rank}</td><td style="text-align:left">${esc(r.name)}${S.user?.id === r.userId ? ' (you)' : ''}</td><td>${r.exact}</td><td>${r.predictions}</td><td><b>${r.points}</b></td></tr>`).join('')}</tbody>
-  </table></div>`;
+    <tbody>${lb.map((r) => `<tr class="${S.user?.id === r.userId ? 'lb-me' : ''}"${S.user?.id === r.userId ? ' aria-current="true"' : ''}><td style="text-align:left">${r.rank}</td><td style="text-align:left">${esc(r.name)}${S.user?.id === r.userId ? ' (you)' : ''}</td><td>${r.exact}</td><td>${r.predictions}</td><td><b>${r.points}</b></td></tr>`).join('')}</tbody>
+  </table></div>${meLine}`;
 }
 
 // ---------------------------------------------------------------- chat
@@ -585,7 +670,11 @@ $('chatForm').addEventListener('submit', async (e) => {
 });
 
 // ---------------------------------------------------------------- ask the match (+ voice)
+let asking = false;
 async function ask(question) {
+  if (asking) return;
+  asking = true;
+  $('askForm').querySelector('button[type="submit"]').disabled = true;
   const list = $('answers');
   const li = document.createElement('li');
   li.innerHTML = `<p class="q">${esc(question)}</p><p class="a muted">Checking the scorecard…</p>`;
@@ -606,6 +695,8 @@ async function ask(question) {
     li.querySelector('.a').classList.add('form-error');
   } finally {
     ask.spoken = false;
+    asking = false;
+    $('askForm').querySelector('button[type="submit"]').disabled = false;
   }
 }
 $('askForm').addEventListener('submit', (e) => {
@@ -673,8 +764,31 @@ async function setupPwa() {
   });
 }
 
+// ---------------------------------------------------------------- admin controls (role checked on the server too)
+function renderAdmin() {
+  const bar = $('adminBar');
+  bar.hidden = S.user?.role !== 'admin';
+}
+$('adminBar').addEventListener('click', async (e) => {
+  const btn = e.target.closest('button[data-action]');
+  if (!btn) return;
+  const body = { action: btn.dataset.action };
+  if (body.action === 'speed') body.intervalMs = Number($('adminSpeed').value);
+  btn.disabled = true;
+  try {
+    const r = await api(`/api/matches/${MATCH}/simulate`, { method: 'POST', body });
+    const st = r.simulator;
+    $('adminStatus').textContent = st ? `${st.paused ? 'Paused' : st.running ? 'Running' : 'Stopped'} · ball every ${st.intervalMs} ms · seq ${st.seq}` : 'Sent to the simulator leader';
+  } catch (err) {
+    $('adminStatus').textContent = err.message;
+  } finally {
+    btn.disabled = false;
+  }
+});
+
 // ---------------------------------------------------------------- boot
 renderAccount();
+renderAdmin();
 renderMyPredictions();
 loadInitial().then(() => connect(), () => setTimeout(connect, 2000));
 loadChat();

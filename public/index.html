@@ -68,6 +68,18 @@
     </nav>
 
     <section id="panel-live" role="tabpanel" aria-labelledby="tab-live" class="panel">
+      <div id="adminBar" class="card admin-bar" hidden>
+        <strong>Simulator (admin)</strong>
+        <div class="admin-actions">
+          <button type="button" class="btn btn-small" data-action="pause">Pause</button>
+          <button type="button" class="btn btn-small" data-action="resume">Resume</button>
+          <button type="button" class="btn btn-small" data-action="step">Bowl 1 ball</button>
+          <label class="sr-only" for="adminSpeed">Ball interval</label>
+          <select id="adminSpeed"><option value="1000">1 s</option><option value="2500" selected>2.5 s</option><option value="3000">3 s</option></select>
+          <button type="button" class="btn btn-small" data-action="speed">Set speed</button>
+        </div>
+        <p id="adminStatus" class="muted" role="status"></p>
+      </div>
       <div id="summaries"></div>
       <h2 class="sr-only">Ball by ball</h2>
       <div class="feed-tools">
