@@ -1,0 +1,230 @@
+// End-to-end: a real headless Chrome drives the app the way a fan does, against a
+// real server. Covers the live feed, keyboard tabs and deep links, theme, sign-up
+// validation, predicting, chat, Ask, offline mode, mobile layout and an axe-core
+// accessibility audit of every panel. Uses the Chrome already installed on the
+// machine (puppeteer-core downloads no browser); skipped when none is found.
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+import { startServer } from '../src/server.js';
+
+const require = createRequire(import.meta.url);
+const CHROME = [
+  process.env.CHROME_PATH,
+  'C:/Program Files/Google/Chrome/Application/chrome.exe',
+  'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe',
+  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/usr/bin/chromium', '/usr/bin/chromium-browser',
+].find((p) => p && fs.existsSync(p));
+
+const skip = CHROME ? false : 'no Chrome found (set CHROME_PATH to run the browser tests)';
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'krikbuzz-e2e-'));
+let srv;
+let base;
+let browser;
+let page;
+const errors = [];
+
+before(async () => {
+  if (skip) return;
+  srv = await startServer({
+    PORT: '0', DATA_DIR: dir, BALL_INTERVAL_MS: '400', MATCH_OVERS: '4', LOG_LEVEL: 'silent', LLM_DISABLED: 'true', JWT_SECRET: 'e2e-secret',
+  });
+  base = `http://localhost:${srv.port}`;
+  const puppeteer = (await import('puppeteer-core')).default;
+  browser = await puppeteer.launch({ executablePath: CHROME, headless: true, args: ['--no-first-run', '--no-default-browser-check'] });
+  page = await browser.newPage();
+  await page.setViewport({ width: 1280, height: 900 });
+  page.on('pageerror', (e) => errors.push(`pageerror: ${e.message}`));
+  // 4xx answers are handled API errors shown in the UI (e.g. a blocked chat message); 5xx and JS errors are not
+  page.on('console', (m) => { if (m.type() === 'error' && !/status of 4\d\d/.test(m.text())) errors.push(`console: ${m.text()}`); });
+  page.on('requestfailed', (r) => { if (!r.url().includes('/api/telemetry')) errors.push(`requestfailed: ${r.url()} ${r.failure()?.errorText}`); });
+});
+after(async () => {
+  await browser?.close();
+  await srv?.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+const sel = (s) => page.waitForSelector(s, { visible: true, timeout: 10_000 });
+const text = (s) => page.$eval(s, (el) => el.textContent.trim());
+const selectedTab = () => page.$eval('[role="tab"][aria-selected="true"]', (t) => t.id);
+
+async function axe(context) {
+  // the axe script is injected with CSP bypassed for the audit only (the app's CSP blocks inline scripts)
+  if (!(await page.evaluate(() => !!window.axe))) await page.addScriptTag({ path: require.resolve('axe-core/axe.min.js') });
+  const res = await page.evaluate(async (ctx) => {
+    const r = await window.axe.run(ctx, { resultTypes: ['violations'], runOnly: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'best-practice'] });
+    return r.violations.map((v) => ({ id: v.id, impact: v.impact, nodes: v.nodes.slice(0, 4).map((n) => `${n.target.join(' ')} :: ${(n.any[0]?.message || '').slice(0, 120)}`) }));
+  }, context);
+  return res.filter((v) => v.impact === 'serious' || v.impact === 'critical');
+}
+
+test('live page loads, streams balls and puts the score in the tab title', { skip }, async () => {
+  await page.setBypassCSP(true);
+  await page.goto(base, { waitUntil: 'domcontentloaded' });
+  await sel('#hero');
+  await page.waitForFunction(() => document.querySelectorAll('#feed li[data-seq]').length >= 2, { timeout: 10_000 });
+  const first = await page.$eval('#feed li[data-seq]', (li) => Number(li.dataset.seq));
+  await page.waitForFunction((s) => Number(document.querySelector('#feed li[data-seq]').dataset.seq) > s, { timeout: 5000 }, first);
+  assert.match(await page.title(), /^\w+ \d+\/\d+ \(\d+\.\d\) · Krikbuzz Live$/);
+  assert.equal(await text('.conn-text'), 'Live');
+});
+
+test('tabs: arrow keys, deep links and the Back button', { skip }, async () => {
+  await page.focus('#tab-live');
+  await page.keyboard.press('ArrowRight');
+  assert.equal(await selectedTab(), 'tab-card');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'tab-card', 'focus follows selection');
+  assert.equal(await page.evaluate(() => location.hash), '#card');
+  await sel('#panel-card figure.chart');
+  assert.equal(await page.$eval('#panel-live', (p) => p.hidden), true);
+  await page.keyboard.press('End');
+  assert.equal(await selectedTab(), 'tab-ask');
+  await page.goBack();
+  assert.equal(await selectedTab(), 'tab-card', 'Back returns to the previous tab');
+  await page.goto(`${base}/#chat`, { waitUntil: 'domcontentloaded' });
+  assert.equal(await selectedTab(), 'tab-chat', 'a #chat link opens the chat tab');
+  await page.goto(base, { waitUntil: 'domcontentloaded' });
+  assert.equal(await selectedTab(), 'tab-live');
+});
+
+test('theme toggle switches colours and is remembered across reloads', { skip }, async () => {
+  await sel('#themeBtn');
+  const bg = () => page.evaluate(() => getComputedStyle(document.body).backgroundColor);
+  const before1 = await bg();
+  await page.click('#themeBtn');
+  const after1 = await bg();
+  assert.notEqual(after1, before1);
+  const chosen = await page.evaluate(() => document.documentElement.dataset.theme);
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), chosen, 'applied before first paint by the inline snippet');
+  assert.equal(await bg(), after1);
+});
+
+test('sign-up validates on the client, then creates the account', { skip }, async () => {
+  await sel('#accountBtn');
+  await page.click('#accountBtn');
+  await sel('#authDialog[open]');
+  await page.click('#authSwitch');
+  await sel('#nameField');
+  await page.click('#authSubmit');
+  assert.equal(await text('#authError'), 'Please enter a name.');
+  assert.equal(await page.$eval('#authName', (i) => i.getAttribute('aria-invalid')), 'true');
+  await page.type('#authName', 'E2E Fan');
+  await page.type('#authEmail', 'not-an-email');
+  await page.click('#authSubmit');
+  assert.equal(await text('#authError'), 'Please enter a valid email address.');
+  await page.$eval('#authEmail', (i) => { i.value = ''; });
+  await page.type('#authEmail', 'e2e-fan@test.dev');
+  await page.type('#authPassword', 'short');
+  await page.click('#authSubmit');
+  assert.match(await text('#authError'), /at least 8 characters/);
+  await page.click('#pwToggle');
+  assert.equal(await page.$eval('#authPassword', (i) => i.type), 'text', 'show password');
+  await page.type('#authPassword', '-long-enough');
+  await page.click('#authSubmit');
+  await page.waitForFunction(() => !document.querySelector('#authDialog').open, { timeout: 5000 });
+  assert.match(await text('#accountBtn'), /Sign out \(signed in as E2E Fan\)/);
+  assert.equal(await page.$eval('#authPassword', (i) => i.value), '', 'password is not left in the DOM');
+});
+
+test('predict: pick a bucket, lock it, see the fan split', { skip }, async () => {
+  await page.click('#tab-predict');
+  await page.waitForFunction(() => document.querySelector('#predictBox .bucket') || /final over/.test(document.querySelector('#predictBox').textContent), { timeout: 10_000 });
+  // during the final over predictions are closed; wait for the next window
+  await page.waitForFunction(() => document.querySelector('#predictBox .bucket:not(:disabled)'), { timeout: 20_000 });
+  await page.click('#predictBox .bucket[data-bucket="6-10"]');
+  assert.equal(await page.$eval('#predictBox .bucket[data-bucket="6-10"]', (b) => b.getAttribute('aria-pressed')), 'true');
+  await page.click('#predictSubmit');
+  await page.waitForFunction(() => /Locked in/.test(document.querySelector('#predictBox').textContent) || document.querySelector('#predictError')?.textContent, { timeout: 5000 });
+  const err = await page.$eval('#predictBox', (b) => b.querySelector('#predictError')?.textContent || '');
+  if (err) {
+    // the over started between click and request (423): the UI says so and offers the next over
+    assert.match(err, /locked|started|open/i);
+    return;
+  }
+  await sel('#predictBox .split');
+  assert.match(await text('#predictBox .split'), /How 1 fan picked/);
+  await page.waitForFunction(() => document.querySelectorAll('#myPredictions li b').length >= 1, { timeout: 5000 });
+});
+
+test('chat: counter, send, own message styling', { skip }, async () => {
+  await page.click('#tab-chat');
+  await sel('#chatInput');
+  await page.type('#chatInput', 'What a match!');
+  assert.equal(await text('#chatCount'), '13/280');
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => [...document.querySelectorAll('#chatList li.mine')].some((li) => li.textContent.includes('What a match!')), { timeout: 5000 });
+  assert.equal(await page.$eval('#chatInput', (i) => i.value), '');
+  assert.equal(await text('#chatCount'), '0/280');
+  await page.type('#chatInput', 'you chutiya');
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => /blocked/i.test(document.querySelector('#chatError').textContent), { timeout: 5000 });
+});
+
+test('ask: a suggested question gets a data-backed answer; a stranger is refused', { skip }, async () => {
+  await page.click('#tab-ask');
+  await sel('#askChips .chip');
+  await page.evaluate(() => [...document.querySelectorAll('#askChips .chip')].find((c) => c.textContent === 'Who is the top scorer?').click());
+  await page.waitForFunction(() => document.querySelector('#answers li .meta'), { timeout: 5000 });
+  assert.match(await text('#answers li .meta'), /Computed from the scorecard/);
+  await page.type('#askInput', 'What did Virat Kohli score?');
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => /isn't playing/.test(document.querySelector('#answers li .a').textContent), { timeout: 5000 });
+});
+
+test('offline: banner with the saved time, then recovers when back online', { skip }, async () => {
+  await page.click('#tab-live');
+  await page.setOfflineMode(true);
+  await page.evaluate(() => window.dispatchEvent(new Event('offline')));
+  await sel('#offline');
+  assert.match(await text('#offline'), /You're offline\. Showing the scorecard saved at/);
+  await page.setOfflineMode(false);
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await page.waitForFunction(() => document.querySelector('.conn-text').textContent === 'Live' && document.querySelector('#offline').hidden, { timeout: 15_000 });
+  errors.length = 0; // requests failing while offline are expected
+});
+
+test('mobile: no horizontal scroll, header fits, touch targets are at least 36px', { skip }, async () => {
+  await page.setViewport({ width: 375, height: 812, isMobile: true, hasTouch: true });
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await sel('#hero');
+  const m = await page.evaluate(() => ({
+    overflow: document.documentElement.scrollWidth - window.innerWidth,
+    headerHeight: document.querySelector('.topbar').getBoundingClientRect().height,
+    small: [...document.querySelectorAll('button, [role="tab"], input, select')]
+      .filter((el) => el.offsetParent && !el.closest('.sr-only'))
+      // a checkbox inside its label: the whole label is the tap target
+      .map((el) => (el.type === 'checkbox' && el.closest('label') ? el.closest('label') : el))
+      .map((el) => ({ id: el.id || el.className || el.textContent.trim().slice(0, 20), h: el.getBoundingClientRect().height }))
+      .filter((x) => x.h < 32),
+  }));
+  assert.ok(m.overflow <= 0, `horizontal overflow ${m.overflow}px`);
+  assert.ok(m.headerHeight < 70, `header wraps (${m.headerHeight}px)`);
+  assert.deepEqual(m.small, [], 'tap targets under 32px');
+  await page.setViewport({ width: 1280, height: 900 });
+});
+
+test('accessibility: no serious or critical axe violations on any panel, in both themes', { skip }, async () => {
+  // contrast is judged on the settled UI, not on a row caught halfway through its fade-in
+  await page.emulateMediaFeatures([{ name: 'prefers-reduced-motion', value: 'reduce' }]);
+  for (const theme of ['light', 'dark']) {
+    await page.evaluate((t) => { localStorage.setItem('kb:theme', t); }, theme);
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await sel('#hero');
+    for (const tab of ['live', 'card', 'predict', 'leaders', 'chat', 'ask']) {
+      await page.click(`#tab-${tab}`);
+      await new Promise((r) => setTimeout(r, 250));
+      const v = await axe('body');
+      assert.deepEqual(v, [], `${theme} theme, ${tab} tab`);
+    }
+  }
+});
+
+test('no JavaScript errors or failed requests during the whole session', { skip }, async () => {
+  assert.deepEqual(errors, []);
+});

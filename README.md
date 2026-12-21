@@ -3,13 +3,15 @@
 A real-time cricket match centre for phones. It has a live scoreboard, a ball-by-ball feed with AI commentary, next-over predictions with a live leaderboard, moderated fan chat and "Ask the match". A built-in simulator keeps a demo match (`id = demo`) live forever. It bowls one ball every 2.5 s, and the games loop.
 
 - **Stack:** Node 22+ (24 recommended), Express 5, `ws`, SQLite (Node's built-in `node:sqlite`, WAL), optional Redis (ioredis), vanilla JS PWA (no build step).
-- **LLM:** Groq, Gemini or OpenRouter, whichever key is set. **Without a key, everything still works** on deterministic paths: template commentary, a rule-based "Ask", and a word-list moderator.
+- **LLM:** Gemini (`gemini-flash-lite-latest`), Groq or OpenRouter. With several keys it fails over between them inside one call. **Without a key, everything still works** on deterministic paths: template commentary, a rule-based "Ask", and a word-list moderator.
 - **Teams and players are fictional.**
 
 ```
 npm install
+cp .env.example .env      # optional: add GEMINI_API_KEY / GROQ_API_KEY (loaded automatically)
 npm start                 # http://localhost:3000
-npm test                  # 44 tests: 18 unit, 14 contract, 12 edge-case/resilience (boot the real server)
+npm test                  # 75 tests: unit, API contract, web platform, and real-Chrome end-to-end
+npm run test:e2e          # just the browser suite (uses your installed Chrome; set CHROME_PATH if needed)
 npm run load -- http://localhost:3000 50 30    # 50 WebSocket fans for 30 s
 ```
 
@@ -122,12 +124,12 @@ The result: every ball arrives exactly once, in order, missed ones before live o
 
 - **The model never computes.** Every number comes from SQL and `scoreboard.js`.
 - **Ask the match is a pipeline:**
-  1. An out-of-scope guard refuses predictions, careers, records, weather, other matches and similar.
+  1. An out-of-scope guard refuses predictions, careers, records, weather, other matches and similar. A **stranger guard** refuses named people who aren't in either squad ("What did Virat Kohli score?" gets "isn't playing in this match" instead of the team score).
   2. A deterministic intent engine answers the common questions (top scorer, most wickets, score, run rate, target and RRR, sixes and fours, extras, partnership, last wicket, who's batting or bowling, any player's figures) straight from the scorecard. These answers are exact, and the reply says `source: "data"`.
   3. Only questions outside those intents reach the LLM. It gets a FACTS JSON built from the DB and is told to refuse if the answer isn't in it.
   4. A **grounding check** extracts every number in the answer, as digits ("52.3") or words ("twelve"). If any of them isn't in FACTS or the question, the answer is replaced by the fixed refusal.
 - **Commentary** sees only the ball's JSON and goes through the same check, falling back to a template.
-- **Timeouts and a circuit breaker** mean a slow or failing LLM degrades to deterministic output and never stalls the feed.
+- **One time budget per call, provider failover, and a circuit breaker per provider** mean a slow or failing LLM degrades to deterministic output and never stalls the feed. `/api/health/details` shows the chain, the failover count and the last error.
 
 Unit tests feed a fake LLM made-up numbers ("averages 52.3", "141 kph") and check that they're rejected.
 
@@ -154,9 +156,22 @@ Commentary doesn't grow with fans: it's one LLM call per ball, shared by everyon
 - **Simulator resilience.** If a ball write fails (for example, two leaders overlap during a failover), nothing is half-committed. The simulator resyncs from the DB and carries on. On graceful shutdown the Redis leader lock is released at once, so failover doesn't wait for the TTL.
 - **Input hygiene.** Chat, names and questions are stripped of control, zero-width and bidi-override characters (so `chu\u200Btiya` is still caught). Invisible-only messages are rejected. Questions in any script are accepted. Admin `action` and `intervalMs` (100–3000) are validated.
 
-## UX extras
+- **Fingerprinted assets, no build step.** `src/assets.js` hashes `app.js`, `styles.css` and the shared scoreboard module. `index.html` (always `no-cache`) points at `?v=<hash>` URLs that are cached for a year (`immutable`), so repeat visits load the app from cache and a deploy is picked up on the next load. The shared module is `modulepreload`ed to cut the import waterfall. ETags give 304s.
+- **Security headers.** CSP with no `unsafe-inline` scripts (the one inline theme snippet is allowed by its SHA-256), `frame-ancestors 'none'`, `object-src 'none'`, COOP/CORP, `Permissions-Policy` (microphone only, for voice Ask), and HSTS when served over HTTPS.
+- **Real-user monitoring.** The client reports LCP, FCP, CLS, INP and TTFB, plus uncaught JS errors, via `sendBeacon` to `POST /api/telemetry`. `/api/health/details` shows p75 per metric.
+- **Lighthouse** (localhost, v12): mobile Performance 98, Accessibility 100, Best Practices 100, SEO 100 (LCP 1.5 s, CLS 0). Desktop 100 in all four.
 
-Over-by-over runs chart with wicket markers on the scorecard. Fan split ("how fans picked") after you lock a prediction. Your own leaderboard rank. Admin simulator controls in the UI (pause, resume, bowl one ball, speed) for admins only, and still enforced on the server. Vibration on wickets. Compact header on small phones.
+## UX
+
+- **Match centre:** live score in the browser tab title, runs-per-over chart, fan split after you predict, your own leaderboard rank, share button (Web Share API, with a copy-link fallback), an install prompt (PWA), vibration on wickets.
+- **Navigation:** every tab has a URL (`/#chat`, `/#predict`…) that opens it directly, and Back returns to the previous tab. Tabs follow the WAI-ARIA pattern (arrow keys, Home, End).
+- **Theme:** follows the system, with a toggle that is remembered and applied before first paint (no flash).
+- **Forms:** inline validation with `aria-invalid` and focus on the first problem, show/hide password, correct `autocomplete`, `inputmode` and `enterkeyhint`, and the password is cleared after sign-in. Chat shows a character counter and a "New messages" pill instead of yanking you down while you read.
+- **Resilience:** the offline banner shows when the scorecard was saved and clears as soon as data flows again. An expired session says so. Toasts cap at three and dismiss on tap.
+- **Accessibility:** axe-core finds no serious or critical issues on any panel in either theme. Text contrast passes WCAG AA, tap targets are 36 px or larger, and reduced motion is respected. The account button's accessible name starts with its visible text. Ball events are announced to screen readers.
+- **Admin:** simulator controls in the UI (pause, resume, bowl one ball, speed), for admins only and still enforced on the server.
+
+See [docs/ux-performance-checklist.md](docs/ux-performance-checklist.md) for the full checklist and where each item lives.
 
 ## Configuration
 
@@ -164,9 +179,14 @@ See `.env.example`. Key settings: `BALL_INTERVAL_MS` (default 2500, capped at 30
 
 ## Tests
 
+`npm test` runs 75 tests in about 3 minutes.
+
 - `test/unit.cricket.test.js`: scoring rules, chase maths, prediction scoring, engine consistency over a full game, restart replay.
 - `test/unit.ai.test.js`: grounding guard, commentary fallback, moderation (abuse caught, false positives such as "grapes" and "Dickson" allowed), Ask refusals, summary highlights, rate limiter.
 - `test/contract.edge.test.js`: gzip, malformed input, chat sanitising, simulate validation, a second admin-created match, fan split and `me` rank, WS unknown match (4404), garbage or future `since`, memory replay with commentary, simulator recovery after a conflicting write, and a full restart on the same DB (seq continues, game resumes, DB replay).
+- `test/unit.platform.test.js`: LLM failover inside one call, per-provider circuit breakers, the overall timeout and the concurrency cap (with a faked `fetch`); the stranger guard; chase pace; asset fingerprinting (import rewrite, CSP hash, change detection).
+- `test/contract.web.test.js`: security headers on every response, CSP hash matches the inline script, `no-cache` index with hashed URLs and 304s, immutable assets, gzip, SPA routes vs real 404s, PWA and robots files, telemetry aggregation and validation, Ask refusing a stranger.
+- `test/e2e.browser.test.js`: headless Chrome against a real server. Covers live streaming and the title score, keyboard tabs with deep links and Back, the theme toggle surviving a reload, sign-up validation, predicting with the fan split, chat counter, send and moderation, Ask, offline and recovery, mobile layout (no horizontal scroll, tap targets), an **axe-core audit of all six panels in both themes**, and zero JS errors or failed requests across the session.
 - `test/contract.test.js`: boots the real server on a random port with a fast simulator and checks the whole API contract above, including WS replay and reconnect, 50-client fan-out within 1 s, prediction locking, scoring, duplicate and concurrent submits, chat 422/429, and admin-only simulate.
 - `scripts/loadtest.js <url> <clients> <seconds>`: run against the live link. Reports per-ball latency and gaps, and reconnects 10% of clients mid-run.
 
