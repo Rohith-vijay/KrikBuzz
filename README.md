@@ -9,7 +9,7 @@ A real-time cricket match centre for phones. It has a live scoreboard, a ball-by
 ```
 npm install
 npm start                 # http://localhost:3000
-npm test                  # 18 unit + 14 contract tests (boots the real server)
+npm test                  # 44 tests: 18 unit, 14 contract, 12 edge-case/resilience (boot the real server)
 npm run load -- http://localhost:3000 50 30    # 50 WebSocket fans for 30 s
 ```
 
@@ -33,7 +33,7 @@ Default admin (seeded on first boot): `admin@krikbuzz.dev` / `admin12345`. **Set
 | `src/cricket/engine.js` | Pure ball generator + state machine (strike rotation, bowler rotation, innings/game end). `replayState()` rebuilds the exact state from stored balls after a restart. |
 | `src/cricket/scoreboard.js` | **The single definition of the score**: runs, wickets, overs (legal balls only), run rate, batting/bowling cards, extras, fall of wickets, target and RRR. The browser imports the *same file* (`/shared/scoreboard.js`), so the client's scoreboard is correct to the ball without refetching. |
 | `src/simulator.js` | One delivery every `BALL_INTERVAL_MS` (≤ 3 s). Commits the ball and settles that over's predictions in one transaction, then publishes. |
-| `src/hub.js` | WebSocket fan-out with gap-free replay (below). It serialises each event once per instance and drops clients that are 2 MB behind (they reconnect and replay). |
+| `src/hub.js` | WebSocket fan-out with gap-free replay (below). It serialises each event once per instance, keeps the last 1,500 balls per match in memory so most reconnects never touch the DB, sends a 10 s app heartbeat, and drops clients that are 2 MB behind (they reconnect and replay). |
 | `src/bus.js` | `LocalBus` (single process) or `RedisBus` (pub/sub + leader lock + shared rate limiter). |
 | `src/ai/*` | LLM client (timeouts, concurrency cap, circuit breaker), commentary, moderation, Ask, innings summary, grounding guard. |
 | `public/` | Mobile-first PWA: tabs (Live, Scorecard, Predict, Leaders, Chat, Ask), offline scorecard, wicket push, voice ask. |
@@ -59,9 +59,9 @@ All bodies are JSON. Auth is `Authorization: Bearer <token>` (HS256 JWT holding 
 | `GET /api/matches` | – | `{matches:[{id,title,teamA,teamB,overs,status,lastSeq,score}]}` |
 | `GET /api/matches/:id` | – | `{match, lastSeq, firstSeq, score, scorecard, predictions:{game,currentInnings,currentOver,open:[{innings,over}]}, summaries, previousResult}` |
 | `GET /api/matches/:id/balls?since=<seq>` | – | `{balls:[...]}`: every ball with `seq > since`, in order (`limit` ≤ 10000, `hasMore`). |
-| `POST /api/matches/:id/predictions` `{innings, over, bucket}` | fan | `bucket` ∈ `0-5`, `6-10`, `11+`; `over` is 1-based. `201 {prediction}`. **423** over already started, **409** already predicted, 400 invalid or not the next over. |
+| `POST /api/matches/:id/predictions` `{innings, over, bucket}` | fan | `bucket` ∈ `0-5`, `6-10`, `11+`; `over` is 1-based. `201 {prediction, distribution}` (the fan split for that over). **423** over already started, **409** already predicted, 400 invalid or not the next over. |
 | `GET /api/matches/:id/predictions/me` | fan | your predictions plus the open window |
-| `GET /api/matches/:id/leaderboard` | – | `{leaderboard:[{rank,userId,name,points,predictions,exact}]}` |
+| `GET /api/matches/:id/leaderboard` | optional | `{leaderboard:[{rank,userId,name,points,predictions,exact}]}`, plus `me` (your own rank, even outside the top 50) when signed in |
 | `GET /api/matches/:id/chat` | – | last 50 messages |
 | `POST /api/matches/:id/chat` `{text}` | fan | `201 {message}`, **429** over 5 msgs / 10 s (`Retry-After`), **422** blocked by moderation (`{reason}`) |
 | `POST /api/matches/:id/ask` `{question}` | optional | `{answer, source: data\|llm\|guard, grounded, asOfSeq}` |
@@ -76,6 +76,7 @@ Messages are JSON with a `type`:
 - `ball`: the full delivery plus `seq` (increasing integer), `score` (score line after the ball), `ts` (server emit time), `overCompleted`, `inningsEnded`. Replayed balls also carry `replay: true`.
 - `replay_done`: sent once every missed ball has been delivered.
 - `commentary` `{seq, text, source}`: arrives after its ball. The feed never waits for the LLM.
+- `heartbeat` every 10 s, so a paused match or innings break isn't mistaken for a dead socket.
 - `over_scored` `{innings, over, runs, leaderboard}`, `summary` `{innings, summary, highlights[3], result}`, `chat` `{id, user, text, ts}`.
 
 Without `since`, the client gets only live events from now on. With `since`, it gets every ball after that `seq` first.
@@ -144,6 +145,19 @@ Commentary doesn't grow with fans: it's one LLM call per ball, shared by everyon
 
 ---
 
+## Performance and edge cases
+
+- **Replay from memory.** The hub keeps a contiguous window of the last 1,500 balls per match, with commentary filled in as it arrives. Older `since` values (or a fresh instance) fall back to paged DB reads. `/api/health/details` reports `replayMemory` and `replayDb`.
+- **Long absences.** A client that was offline for more than 60 s re-fetches the current game over REST instead of replaying hundreds of balls one by one, then resumes with `since`. If the server's history is behind the client's (database reset), the client starts over from the server's state.
+- **Client rendering.** A live ball prepends one feed row instead of re-rendering ~150. The scorecard only renders while its tab is open. The predict box never re-renders under the user's focus.
+- **Caching and transport.** JSON responses over 1 KB are gzip-compressed. The leaderboard is cached until the next ball, and previous-game results are cached because they never change.
+- **Simulator resilience.** If a ball write fails (for example, two leaders overlap during a failover), nothing is half-committed. The simulator resyncs from the DB and carries on. On graceful shutdown the Redis leader lock is released at once, so failover doesn't wait for the TTL.
+- **Input hygiene.** Chat, names and questions are stripped of control, zero-width and bidi-override characters (so `chu\u200Btiya` is still caught). Invisible-only messages are rejected. Questions in any script are accepted. Admin `action` and `intervalMs` (100–3000) are validated.
+
+## UX extras
+
+Over-by-over runs chart with wicket markers on the scorecard. Fan split ("how fans picked") after you lock a prediction. Your own leaderboard rank. Admin simulator controls in the UI (pause, resume, bowl one ball, speed) for admins only, and still enforced on the server. Vibration on wickets. Compact header on small phones.
+
 ## Configuration
 
 See `.env.example`. Key settings: `BALL_INTERVAL_MS` (default 2500, capped at 3000 by the admin `speed` action), `MATCH_OVERS` (default 10, a T10 demo so innings change often), `GROQ_API_KEY` / `GEMINI_API_KEY` / `OPENROUTER_API_KEY`, `REDIS_URL`, `ADMIN_EMAIL` / `ADMIN_PASSWORD`, `JWT_SECRET`.
@@ -152,6 +166,7 @@ See `.env.example`. Key settings: `BALL_INTERVAL_MS` (default 2500, capped at 30
 
 - `test/unit.cricket.test.js`: scoring rules, chase maths, prediction scoring, engine consistency over a full game, restart replay.
 - `test/unit.ai.test.js`: grounding guard, commentary fallback, moderation (abuse caught, false positives such as "grapes" and "Dickson" allowed), Ask refusals, summary highlights, rate limiter.
+- `test/contract.edge.test.js`: gzip, malformed input, chat sanitising, simulate validation, a second admin-created match, fan split and `me` rank, WS unknown match (4404), garbage or future `since`, memory replay with commentary, simulator recovery after a conflicting write, and a full restart on the same DB (seq continues, game resumes, DB replay).
 - `test/contract.test.js`: boots the real server on a random port with a fast simulator and checks the whole API contract above, including WS replay and reconnect, 50-client fan-out within 1 s, prediction locking, scoring, duplicate and concurrent submits, chat 422/429, and admin-only simulate.
 - `scripts/loadtest.js <url> <clients> <seconds>`: run against the live link. Reports per-ball latency and gaps, and reconnects 10% of clients mid-run.
 
