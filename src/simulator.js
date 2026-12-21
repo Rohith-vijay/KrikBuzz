@@ -1,0 +1,180 @@
+import { advance, nextDelivery, replayState, TEAM_NAMES } from './cricket/engine.js';
+import { generateCommentary, templateCommentary } from './ai/commentary.js';
+import { generateSummary } from './ai/summary.js';
+
+/**
+ * Drives one match: one delivery every `intervalMs`, forever (games loop).
+ * The hot path per ball is: generate -> commit (ball + prediction scoring, one
+ * transaction) -> publish. Commentary, summaries and push run afterwards and
+ * can never delay the next ball or the fan-out.
+ */
+export class Simulator {
+  constructor({ matchId, store, bus, llm, push, intervalMs, logger = console, rng = Math.random }) {
+    Object.assign(this, { matchId, store, bus, llm, push, intervalMs, log: logger, rng });
+    this.running = false;
+    this.paused = false;
+    this.timer = null;
+    this.ballsBowled = 0;
+  }
+
+  init() {
+    const meta = this.store.match(this.matchId);
+    const last = this.store.lastBall(this.matchId);
+    const lastGameBalls = last ? this.store.gameBalls(this.matchId, last.game) : [];
+    this.state = replayState(lastGameBalls, meta.overs, TEAM_NAMES, last ? last.game + 1 : 1);
+    this.seq = this.store.maxSeq(this.matchId);
+  }
+
+  start() {
+    if (this.running) return;
+    this.init();
+    this.running = true;
+    this.paused = false;
+    this.nextAt = Date.now() + this.intervalMs;
+    this.schedule();
+    this.log.info?.(`simulator ${this.matchId}: game ${this.state.game}, innings ${this.state.innings}, from seq ${this.seq}`);
+  }
+
+  stop() {
+    this.running = false;
+    clearTimeout(this.timer);
+  }
+
+  schedule() {
+    clearTimeout(this.timer);
+    if (!this.running || this.paused) return;
+    const delay = Math.max(0, this.nextAt - Date.now());
+    this.timer = setTimeout(() => {
+      this.nextAt += this.intervalMs;
+      // after a long stall (laptop sleep), don't burst: restart the cadence
+      if (this.nextAt < Date.now()) this.nextAt = Date.now() + this.intervalMs;
+      try { this.bowl(); } catch (e) { this.log.error?.('simulator error', e); }
+      this.schedule();
+    }, delay);
+  }
+
+  pause() { this.paused = true; clearTimeout(this.timer); }
+  resume() {
+    if (!this.running) return this.start();
+    this.paused = false;
+    this.nextAt = Date.now() + this.intervalMs;
+    this.schedule();
+  }
+  setSpeed(ms) {
+    this.intervalMs = Math.max(100, Math.min(3000, ms));
+    this.nextAt = Date.now() + this.intervalMs;
+    this.schedule();
+  }
+
+  status() {
+    return {
+      matchId: this.matchId, running: this.running, paused: this.paused, intervalMs: this.intervalMs,
+      seq: this.seq, game: this.state?.game, innings: this.state?.innings, ballsBowled: this.ballsBowled,
+    };
+  }
+
+  /** Bowl exactly one delivery. Returns the published ball message. */
+  bowl() {
+    if (!this.state) this.init();
+    const d = nextDelivery(this.state, this.rng);
+    const result = advance(this.state, d);
+    const ball = { ...d, matchId: this.matchId, seq: this.seq + 1, ts: Date.now(), runs: d.batRuns + d.extras };
+
+    const scored = this.store.recordBall(ball, result);
+    this.seq = ball.seq;
+    this.state = result.state;
+    this.ballsBowled++;
+
+    const score = this.store.score(this.matchId);
+    const msg = { type: 'ball', ...ball, commentary: null, score, overCompleted: result.overCompleted, inningsEnded: result.inningsEnded };
+    this.bus.publish(this.matchId, msg).catch((e) => this.log.error?.('publish failed', e));
+
+    if (scored) {
+      this.bus.publish(this.matchId, {
+        type: 'over_scored', ...scored, game: ball.game, leaderboard: this.store.leaderboard(this.matchId, 20), ts: Date.now(),
+      }).catch(() => {});
+    }
+    this.afterBall(msg, result).catch((e) => this.log.error?.('afterBall', e));
+    return msg;
+  }
+
+  /** Slow, optional work: never awaited by the ball loop. */
+  async afterBall(msg, result) {
+    const tasks = [this.commentate(msg)];
+    if (msg.isWicket && this.push) tasks.push(this.push.notifyWicket(this.matchId, msg, templateCommentary(msg)));
+    if (result.inningsEnded) tasks.push(this.summarise(msg));
+    await Promise.allSettled(tasks);
+  }
+
+  async commentate(msg) {
+    const { text, source } = await generateCommentary(this.llm, msg);
+    this.store.setCommentary(this.matchId, msg.seq, text);
+    await this.bus.publish(this.matchId, { type: 'commentary', matchId: this.matchId, seq: msg.seq, text, source, ts: Date.now() });
+  }
+
+  async summarise(msg) {
+    const c = this.store.card(this.matchId);
+    // the card may already show the next game's first ball; rebuild the game we just ended
+    const balls = c.game === msg.game ? c.balls : this.store.gameBalls(this.matchId, msg.game);
+    const { buildScorecard } = await import('./cricket/scoreboard.js');
+    const card = buildScorecard(balls, c.meta);
+    const inn = card.innings[msg.innings - 1];
+    if (!inn) return;
+    const s = await generateSummary(this.llm, inn, card);
+    this.store.saveSummary(this.matchId, msg.game, msg.innings, s);
+    await this.bus.publish(this.matchId, {
+      type: 'summary', matchId: this.matchId, game: msg.game, innings: msg.innings, summary: s.summary,
+      highlights: s.highlights, result: card.result, source: s.source, ts: Date.now(),
+    });
+  }
+}
+
+/** Owns all simulators on the leader instance; handles admin control messages. */
+export class SimulatorManager {
+  constructor(deps) {
+    this.deps = deps;
+    this.sims = new Map();
+    this.leader = false;
+  }
+
+  get(matchId) { return this.sims.get(matchId); }
+
+  ensure(matchId) {
+    let sim = this.sims.get(matchId);
+    if (!sim) {
+      sim = new Simulator({ ...this.deps, matchId, intervalMs: this.deps.intervalMs });
+      this.sims.set(matchId, sim);
+    }
+    return sim;
+  }
+
+  startAll() {
+    this.leader = true;
+    for (const m of this.deps.store.matches()) if (m.status === 'live') this.ensure(m.id).start();
+  }
+
+  stopAll() {
+    this.leader = false;
+    for (const s of this.sims.values()) s.stop();
+    this.sims.clear();
+  }
+
+  control(matchId, { action = 'start', intervalMs } = {}) {
+    const sim = this.ensure(matchId);
+    switch (action) {
+      case 'start': sim.start(); this.deps.store.setMatchStatus(matchId, 'live'); break;
+      case 'pause': sim.pause(); break;
+      case 'resume': sim.resume(); break;
+      case 'stop': sim.stop(); this.deps.store.setMatchStatus(matchId, 'paused'); break;
+      case 'step': {
+        const ball = sim.bowl();
+        return { ...sim.status(), ball };
+      }
+      case 'speed': sim.setSpeed(Number(intervalMs)); break;
+      case 'status': break;
+      default: throw Object.assign(new Error(`unknown action ${action}`), { status: 400 });
+    }
+    if (intervalMs && action !== 'speed') sim.setSpeed(Number(intervalMs));
+    return sim.status();
+  }
+}

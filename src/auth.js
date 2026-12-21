@@ -1,0 +1,67 @@
+import bcrypt from 'bcryptjs';
+import jwt from 'jsonwebtoken';
+
+/**
+ * Bearer-token auth. Passwords: bcrypt (cost 10). Tokens: HS256 JWT carrying
+ * only the user id; the role is re-read from the database on every request,
+ * so demoting an admin takes effect immediately and a forged role claim in a
+ * token is meaningless.
+ */
+export function makeAuth({ store, cfg }) {
+  const sign = (user) => jwt.sign({ sub: String(user.id) }, cfg.jwtSecret, { expiresIn: cfg.jwtTtl, algorithm: 'HS256' });
+
+  const publicUser = (u) => ({ id: u.id, email: u.email, name: u.name, role: u.role });
+
+  function resolve(req) {
+    const h = req.headers.authorization || '';
+    const m = /^Bearer\s+(.+)$/i.exec(h);
+    if (!m) return null;
+    try {
+      const payload = jwt.verify(m[1], cfg.jwtSecret, { algorithms: ['HS256'] });
+      return store.userById(Number(payload.sub)) || null;
+    } catch {
+      return null;
+    }
+  }
+
+  const optional = (req, _res, next) => { req.user = resolve(req); next(); };
+
+  const required = (req, res, next) => {
+    req.user = resolve(req);
+    if (!req.user) return res.status(401).json({ error: 'Authentication required' });
+    next();
+  };
+
+  const role = (r) => (req, res, next) =>
+    required(req, res, () => (req.user.role === r ? next() : res.status(403).json({ error: `Requires ${r} role` })));
+
+  async function seedAdmin() {
+    const email = cfg.adminEmail;
+    const existing = store.userByEmail(email);
+    if (!existing) {
+      store.createUser({ email, passwordHash: await bcrypt.hash(cfg.adminPassword, 10), name: 'Match Admin', role: 'admin' });
+    } else if (existing.role !== 'admin') {
+      store.q.setRole.run('admin', existing.id);
+    }
+  }
+
+  const dummyHash = bcrypt.hashSync('not-a-real-password', 10);
+  return { sign, publicUser, optional, required, role, seedAdmin, dummyHash, hash: (p) => bcrypt.hash(p, 10), compare: bcrypt.compare };
+}
+
+/** In-memory sliding-window limiter (per instance). */
+export class MemoryLimiter {
+  constructor() { this.hits = new Map(); }
+  async hit(key, limit, windowMs) {
+    const now = Date.now();
+    const arr = (this.hits.get(key) || []).filter((t) => t > now - windowMs);
+    arr.push(now);
+    this.hits.set(key, arr);
+    if (this.hits.size > 50_000) this.sweep(windowMs);
+    return { allowed: arr.length <= limit, count: arr.length, retryAfterMs: arr.length > limit ? arr[0] + windowMs - now : 0 };
+  }
+  sweep(windowMs) {
+    const cutoff = Date.now() - windowMs;
+    for (const [k, v] of this.hits) if (!v.length || v[v.length - 1] < cutoff) this.hits.delete(k);
+  }
+}
