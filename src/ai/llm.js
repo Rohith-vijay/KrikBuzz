@@ -4,41 +4,55 @@
  *  - hard timeout on every call
  *  - concurrency cap: when saturated we fail fast so callers use their
  *    deterministic fallback instead of queueing behind the LLM
- *  - circuit breaker: after repeated failures the LLM is skipped for a while
+ *  - failover: every configured provider is tried in order, each with its own
+ *    circuit breaker (after 3 failures in a row it is skipped for 30 s)
  * With no API key configured, `available` is false and every feature runs on
  * its deterministic path (the app is fully functional offline).
  */
+const DEFAULT_MODELS = {
+  groq: 'llama-3.1-8b-instant',
+  // 2.x models are closed to new keys; the -latest alias keeps tracking the current lite model
+  gemini: 'gemini-flash-lite-latest',
+  openrouter: 'meta-llama/llama-3.1-8b-instruct',
+};
+
 export class LLM {
   constructor(cfg, logger = console) {
     this.cfg = cfg;
     this.log = logger;
     this.inFlight = 0;
     this.maxInFlight = 4;
-    this.failures = 0;
-    this.openUntil = 0;
-    this.provider = this.pickProvider();
-    this.stats = { calls: 0, ok: 0, failed: 0, skipped: 0 };
+    this.providers = this.pickProviders();
+    this.provider = this.providers[0] || null; // primary, kept for callers that report it
+    this.stats = { calls: 0, ok: 0, failed: 0, skipped: 0, failovers: 0 };
   }
 
-  pickProvider() {
+  pickProviders() {
     const c = this.cfg;
-    if (c.disabled) return null;
-    const order = c.provider ? [c.provider] : ['groq', 'gemini', 'openrouter'];
-    for (const p of order) {
-      if (p === 'groq' && c.groqKey) return { name: 'groq', model: c.model || 'llama-3.1-8b-instant' };
-      if (p === 'gemini' && c.geminiKey) return { name: 'gemini', model: c.model || 'gemini-2.0-flash' };
-      if (p === 'openrouter' && c.openrouterKey)
-        return { name: 'openrouter', model: c.model || 'meta-llama/llama-3.1-8b-instruct' };
-    }
-    return null;
+    if (c.disabled) return [];
+    const keys = { groq: c.groqKey, gemini: c.geminiKey, openrouter: c.openrouterKey };
+    const order = c.provider ? [c.provider, ...Object.keys(keys).filter((p) => p !== c.provider)] : Object.keys(keys);
+    return order.filter((p) => keys[p]).map((name, i) => ({
+      name,
+      // LLM_MODEL applies to the primary provider only; fallbacks use their own default
+      model: (i === 0 && c.model) || DEFAULT_MODELS[name],
+      failures: 0,
+      openUntil: 0,
+    }));
   }
 
   get available() {
-    return !!this.provider && Date.now() >= this.openUntil;
+    const now = Date.now();
+    return this.providers.some((p) => now >= p.openUntil);
   }
 
   get info() {
-    return { provider: this.provider?.name || 'none', model: this.provider?.model || null, ...this.stats };
+    return {
+      provider: this.provider?.name || 'none',
+      model: this.provider?.model || null,
+      chain: this.providers.map((p) => ({ name: p.name, model: p.model, open: Date.now() < p.openUntil })),
+      ...this.stats,
+    };
   }
 
   async complete({ system, user, maxTokens = 120, temperature = 0.4, timeoutMs }) {
@@ -46,29 +60,41 @@ export class LLM {
     if (this.inFlight >= this.maxInFlight) { this.stats.skipped++; throw new Error('llm busy'); }
     this.inFlight++;
     this.stats.calls++;
+    // one time budget for the whole call, fallbacks included: the feed never waits longer
     const signal = AbortSignal.timeout(timeoutMs || this.cfg.timeoutMs);
+    let lastErr = new Error('llm unavailable');
     try {
-      const text = this.provider.name === 'gemini'
-        ? await this.gemini(system, user, maxTokens, temperature, signal)
-        : await this.openaiCompatible(system, user, maxTokens, temperature, signal);
-      this.failures = 0;
-      this.stats.ok++;
-      return text.trim();
-    } catch (e) {
-      this.stats.failed++;
-      if (++this.failures >= 3) {
-        this.openUntil = Date.now() + 30_000;
-        this.failures = 0;
-        this.log.warn?.(`LLM circuit open for 30s: ${e.message}`);
+      let tried = 0;
+      for (const p of this.providers) {
+        if (Date.now() < p.openUntil || signal.aborted) continue;
+        if (tried++) this.stats.failovers++;
+        try {
+          const text = p.name === 'gemini'
+            ? await this.gemini(p, system, user, maxTokens, temperature, signal)
+            : await this.openaiCompatible(p, system, user, maxTokens, temperature, signal);
+          if (!text.trim()) throw new Error(`${p.name} returned an empty answer`);
+          p.failures = 0;
+          this.stats.ok++;
+          return text.trim();
+        } catch (e) {
+          lastErr = e;
+          this.stats.lastError = `${p.name}: ${e.name === 'TimeoutError' ? 'timeout' : e.message}`.slice(0, 160);
+          if (++p.failures >= 3) {
+            p.openUntil = Date.now() + 30_000;
+            p.failures = 0;
+            this.log.warn?.(`LLM ${p.name} circuit open for 30s: ${e.message}`);
+          }
+        }
       }
-      throw e;
+      this.stats.failed++;
+      throw lastErr;
     } finally {
       this.inFlight--;
     }
   }
 
-  async openaiCompatible(system, user, maxTokens, temperature, signal) {
-    const isGroq = this.provider.name === 'groq';
+  async openaiCompatible(p, system, user, maxTokens, temperature, signal) {
+    const isGroq = p.name === 'groq';
     const url = isGroq
       ? 'https://api.groq.com/openai/v1/chat/completions'
       : 'https://openrouter.ai/api/v1/chat/completions';
@@ -78,7 +104,7 @@ export class LLM {
       signal,
       headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
       body: JSON.stringify({
-        model: this.provider.model,
+        model: p.model,
         max_tokens: maxTokens,
         temperature,
         messages: [
@@ -87,13 +113,13 @@ export class LLM {
         ],
       }),
     });
-    if (!res.ok) throw new Error(`${this.provider.name} HTTP ${res.status}`);
+    if (!res.ok) throw new Error(`${p.name} HTTP ${res.status}`);
     const data = await res.json();
     return data.choices?.[0]?.message?.content || '';
   }
 
-  async gemini(system, user, maxTokens, temperature, signal) {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${this.provider.model}:generateContent`;
+  async gemini(p, system, user, maxTokens, temperature, signal) {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${p.model}:generateContent`;
     const res = await fetch(url, {
       method: 'POST',
       signal,
@@ -101,11 +127,12 @@ export class LLM {
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: system }] },
         contents: [{ role: 'user', parts: [{ text: user }] }],
-        generationConfig: { maxOutputTokens: maxTokens, temperature },
+        // short factual answers: minimal "thinking", so the token limit and the time budget go to the answer
+        generationConfig: { maxOutputTokens: maxTokens, temperature, thinkingConfig: { thinkingLevel: 'minimal' } },
       }),
     });
     if (!res.ok) throw new Error(`gemini HTTP ${res.status}`);
     const data = await res.json();
-    return data.candidates?.[0]?.content?.parts?.map((p) => p.text).join('') || '';
+    return data.candidates?.[0]?.content?.parts?.map((x) => x.text).join('') || '';
   }
 }

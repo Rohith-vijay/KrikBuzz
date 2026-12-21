@@ -1,4 +1,5 @@
 import { checkGrounded, oneLine } from './grounding.js';
+import { TEAMS } from '../cricket/engine.js';
 
 /**
  * "Ask the match".
@@ -72,6 +73,36 @@ function findPlayer(q, card) {
   for (const n of names) if (q.includes(n.toLowerCase())) return n;
   for (const n of names) if (words.has(lastName(n))) return n;
   for (const n of names) if (words.has(firstName(n))) return n;
+  return null;
+}
+
+const NOT_NAMES = new Set(['who', 'what', 'how', 'is', 'are', 'the', 'team', 'they', 'he', 'she', 'it', 'anyone', 'anybody', 'somebody',
+  'someone', 'everyone', 'nobody', 'their', 'his', 'her', 'this', 'that', 'there', 'which', 'batter', 'batsman', 'bowler', 'striker']);
+
+/**
+ * A person the fan named who is not in this match ("What did Virat Kohli score?").
+ * Without this check the generic "score" rule would answer with the team score.
+ */
+export function unknownPlayer(question, card, meta) {
+  const known = new Set();
+  for (const i of card.innings) {
+    i.batting.forEach((b) => b.name.toLowerCase().split(' ').forEach((w) => known.add(w)));
+    i.bowling.forEach((b) => b.name.toLowerCase().split(' ').forEach((w) => known.add(w)));
+  }
+  for (const t of [meta?.teamA, meta?.teamB]) t?.toLowerCase().split(' ').forEach((w) => known.add(w));
+  // the full squads, so a player who hasn't batted yet is still recognised
+  for (const t of [meta?.teamA, meta?.teamB]) for (const p of (TEAMS[t] || [])) String(p.name || p).toLowerCase().split(' ').forEach((w) => known.add(w));
+  const candidates = [];
+  // Two or more capitalised words not at the start of a sentence: "Virat Kohli", "MS Dhoni"
+  for (const m of question.matchAll(/(?<!^|[.?!]\s)\b([A-Z][a-zA-Z']+(?:\s+[A-Z][a-zA-Z']+)+)\b/g)) candidates.push(m[1]);
+  // "did kohli score", "has bumrah taken", "how many runs did rohit sharma make"
+  const m = question.toLowerCase().match(/\b(?:did|has|have|is|was)\s+([a-z']+(?:\s+[a-z']+)?)\s+(?:score|scored|make|made|take|taken|took|hit|bowl|bowled|get|got)\b/);
+  if (m) candidates.push(m[1]);
+  for (const c of candidates) {
+    const words = c.toLowerCase().replace(/'s\b/g, '').split(/\s+/).filter((w) => !NOT_NAMES.has(w));
+    // "Rahul Dravid" is a stranger even though one of our players is called Rahul
+    if (words.length && words.some((w) => !known.has(w))) return c;
+  }
   return null;
 }
 
@@ -179,6 +210,15 @@ export function ruleAnswer(question, card, prevResult) {
     if (prevResult) return { intent: 'result', answer: `This game is still in progress. The previous game: ${prevResult}.` };
     return { intent: 'result', answer: 'The game is still in progress, there is no result yet.' };
   }
+  if (/ahead|behind|on track|keep(ing)? up|up with the rate|of the rate/.test(q) && card.innings.length === 2 && !card.complete) {
+    const diff = Math.round((cur.runRate - card.requiredRunRate) * 100) / 100;
+    return {
+      intent: 'chase_pace',
+      answer: diff >= 0
+        ? `Yes: ${cur.battingTeam} are scoring at ${cur.runRate} and need ${card.requiredRunRate} an over, so they are at or above the rate.`
+        : `No: ${cur.battingTeam} are scoring at ${cur.runRate} but need ${card.requiredRunRate} an over from here.`,
+    };
+  }
   if (/required|need|target|chase|to win/.test(q)) {
     if (card.innings.length < 2) {
       return { intent: 'target', answer: cur.complete ? `The target is ${card.target}.` : `${cur.battingTeam} are batting first; there is no target yet.` };
@@ -216,6 +256,11 @@ export async function askMatch({ question, card, meta, prevResult, llm }) {
   const q = String(question || '').trim();
   const lower = ` ${q.toLowerCase()} `;
   if (OUT_OF_SCOPE.some((re) => re.test(lower))) return { answer: REFUSAL, source: 'guard', grounded: true };
+
+  const stranger = card.innings.length ? unknownPlayer(q, card, meta) : null;
+  if (stranger) {
+    return { answer: `${stranger} isn't playing in this match, so I have no data on them. Ask me about ${meta.teamA} or ${meta.teamB}.`, source: 'guard', grounded: true };
+  }
 
   const rule = ruleAnswer(q, card, prevResult);
   if (rule) return { answer: rule.answer, source: 'data', intent: rule.intent, grounded: true };
