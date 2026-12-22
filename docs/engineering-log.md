@@ -1,0 +1,37 @@
+# Engineering log: what broke, how it was found, how it was fixed
+
+Audit of 22 Dec 2026. The 75 tests that existed were all green. These bugs were found by reading the code against the brief, writing a probe script to reproduce each suspicion, and running against the real Gemini API instead of a fake. Each has a test in `test/regression.test.js` or `test/scaleout.test.js` unless noted.
+
+## Would have hurt on the live link
+
+| What broke | Why the tests missed it | Fix |
+|---|---|---|
+| **One malformed request crashed the server.** `GET //` with an `Upgrade` header made `new URL()` throw outside any handler. | Tests only sent valid upgrades. | `URL.canParse`, and a catch on the async connect handler. |
+| **AI moderation never ran.** The call used `maxTokens: 3`. Gemini then returns `MAX_TOKENS` with no text, which looked like an outage, so chat fell back to the word list and let everything else through. | Unit tests used a fake LLM that always answered. | `maxTokens: 20`. A refusal by Gemini's own safety filter now means BLOCK, not "provider down". |
+| **Commentary starved the other AI features.** One call per ball is 24 a minute. In a burst of back-to-back calls the key began timing out after 6 and the shared circuit breaker opened, which also switched off moderation and Ask. | No test ran at match pace against a real key. | Balls within 5 s share one call (each line is still checked against its own ball). Commentary has its own breaker. With nobody watching, no calls are made. |
+| **Failover could not help with a hang.** The first provider could use the whole time budget. Gemini was measured taking 14-15 s on 2 of 12 calls. | The failover test used fast errors, not hangs. | A provider with a backup behind it gets 60% of the budget. |
+| **Long replays cut slow phones off.** A replay was written without waiting for the client, so more than 2 MB of backlog hit the "lagging client" limit. | Test databases were small. | Replay waits for the client to drain. The longest replay is 5,000 balls (about 3.5 h), flagged `truncated`; `GET /balls?since=` still pages through everything. |
+| **Changing `ADMIN_PASSWORD` did nothing** once the account existed, and production fell back to the password printed in the README. | Every test starts with a new database. | The stored hash follows the variable. Production without one generates a random password in `DATA_DIR/.admin-password`. |
+
+## Wrong answers
+
+- "Who is the **Top Scorer**?" got "Top Scorer isn't playing in this match": Title Case looked like a person's name.
+- "How many runs in the **last over**?", "in over 3", "after 5 overs" and "in the first innings" all got the team's current total. They now have exact rules. A question the scorecard can't settle ("who bowled the last over?") goes to the LLM or is refused.
+- The batter "on strike" was the one who faced the *last* ball, so it was wrong after every single and named a dismissed batter after a wicket. A test now compares the scorecard with the engine after every ball of 500.
+- Batters were given out bowled, caught or lbw off a free hit.
+- Moderation blocked "this pitc**h has holes**" and "**choti ya**ar" because it joined words together. Hindi script was not checked at all.
+
+## Smaller
+
+- `Retry-After` was wrong if you kept tapping Send: refused attempts extended the block.
+- Admin "start" did nothing on a paused match. Fractional `overs` were accepted. A bad `%` escape in a URL was a 500.
+- A ball whose AI line was lost in a restart had no commentary. The template line is now stored with the ball.
+- Chat sent while a fan was disconnected never appeared until a reload (browser test). "Last game" went stale when a new game began (no test).
+- The green "+10" on a correct prediction failed WCAG AA contrast in the light theme. The axe audit only caught it when the test fan happened to guess right, so it now always shows every kind of result.
+- Anyone could register any URL for push, and the server would call it on every wicket. Only real push services are accepted now.
+
+## Known limits
+
+- **Gemini alone still has slow spells.** In a 45 s run at match pace (before the failover change) 10 of 18 balls got an AI line and 2 of 3 moderation checks timed out and used the word list. A second provider key (`GROQ_API_KEY`) is the intended remedy; failover is tested with fake providers only.
+- **Redis mode** is tested with two real app instances and the real `ioredis` client, against a small in-test Redis server. It has not been run against a real Redis, and the Docker files have not been built.
+- **SQLite** means one machine. See "What breaks first at 100,000 fans" in the README.

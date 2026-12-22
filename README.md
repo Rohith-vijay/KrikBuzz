@@ -10,12 +10,12 @@ A real-time cricket match centre for phones. It has a live scoreboard, a ball-by
 npm install
 cp .env.example .env      # optional: add GEMINI_API_KEY / GROQ_API_KEY (loaded automatically)
 npm start                 # http://localhost:3000
-npm test                  # 75 tests: unit, API contract, web platform, and real-Chrome end-to-end
+npm test                  # 97 tests: unit, API contract, scale-out, regressions, and real-Chrome end-to-end
 npm run test:e2e          # just the browser suite (uses your installed Chrome; set CHROME_PATH if needed)
 npm run load -- http://localhost:3000 50 30    # 50 WebSocket fans for 30 s
 ```
 
-Default admin (seeded on first boot): `admin@krikbuzz.dev` / `admin12345`. **Set `ADMIN_PASSWORD` and `JWT_SECRET` in any real deployment** (see `.env.example`).
+Default admin (seeded on first boot): `admin@krikbuzz.dev` / `admin12345`. With `NODE_ENV=production` (the Dockerfile sets it) that default is never used: set `ADMIN_PASSWORD`, or a random one is generated in `DATA_DIR/.admin-password`. Set `JWT_SECRET` too (see `.env.example`).
 
 ---
 
@@ -74,7 +74,7 @@ All bodies are JSON. Auth is `Authorization: Bearer <token>` (HS256 JWT holding 
 
 Messages are JSON with a `type`:
 
-- `hello`: `{lastSeq, since, replaying, score}`, sent first.
+- `hello`: `{lastSeq, since, replaying, score}`, sent first. `truncated: true` means the client was more than `REPLAY_MAX_BALLS` (5,000, about 3.5 h) behind: the replay starts at `since + 1`, and `GET /balls?since=` has the rest.
 - `ball`: the full delivery plus `seq` (increasing integer), `score` (score line after the ball), `ts` (server emit time), `overCompleted`, `inningsEnded`. Replayed balls also carry `replay: true`.
 - `replay_done`: sent once every missed ball has been delivered.
 - `commentary` `{seq, text, source}`: arrives after its ball. The feed never waits for the LLM.
@@ -95,13 +95,13 @@ Without `since`, the client gets only live events from now on. With `since`, it 
 
 **M4 Predictions.** Open only for the next over, and locked the moment that over's first ball (legal or not) is committed. Locking is exact: the prediction insert runs `BEGIN IMMEDIATE` and checks for the over's first ball, while the ball insert and the scoring share one transaction, so the two can't interleave even across processes. A unique key gives one prediction per fan per over (8 parallel submits produce one row, which is tested). Scoring is 10 for the right bucket and 3 for the adjacent one, done in the same transaction as the over's last ball. Overs that are never bowled (all out, target reached) are voided. The leaderboard is pushed over the socket after every over.
 
-**M5 Chat.** Sliding-window limit of 5 per 10 s per fan (Redis sorted set when scaled out). Moderation has two layers, a normalised word list (English plus Hinglish, catching leetspeak, letter stretching and spacing) and then an LLM classifier with a 1.5 s timeout. Blocked messages get **422** and are never stored or broadcast. Links are blocked.
+**M5 Chat.** Sliding-window limit of 5 per 10 s per fan (Redis sorted set when scaled out). Moderation has two layers, a normalised word list (English plus Hinglish, catching leetspeak, letter stretching and spacing) and then an LLM classifier with a 3.5 s timeout. If the LLM is down, the word list alone decides. Blocked messages get **422** and are never stored or broadcast. Links are blocked.
 
-**M6 AI.** (a) Commentary for every ball, generated *after* the ball is published. The model sees only that ball's JSON, and output that mentions a number not in the ball is thrown away and replaced by a template line. (b) "Ask the match": see below.
+**M6 AI.** (a) Commentary for every ball, generated *after* the ball is published. Every ball is stored with a template line, and an AI line replaces it. Balls less than 5 s apart share one LLM call to stay inside small quotas, and no calls are made when nobody is watching. The model sees only the balls' JSON, and output that mentions a number not in the ball is thrown away and replaced by a template line. (b) "Ask the match": see below.
 
 **M7 Product quality.** Mobile-first layout with skeleton loading states, empty states ("Waiting for the first ball…", "No messages yet") and error states (retry, 422/429 messages, offline banner). It follows the WAI-ARIA tabs pattern with arrow, Home and End keys, has a skip link, visible focus and live regions. Wickets are announced assertively, there's an opt-in "read every ball" mode, and the predict box never steals focus. It respects `prefers-reduced-motion` and dark mode.
 
-**G1 Scale-out.** `docker compose up --build` runs two app instances, Redis and nginx on :8080. One instance holds a Redis lock (`SET NX PX`, renewed every 3 s) and runs the simulator. If it dies, the other takes over within about 10 s and resumes the same game from the DB. Both hubs subscribe to the match channel. Admin commands sent to the non-leader are forwarded over the bus (`202`). *Note: the Redis path is implemented but was not exercised in this repo's automated tests (they use the in-memory bus).*
+**G1 Scale-out.** `docker compose up --build` runs two app instances, Redis and nginx on :8080. One instance holds a Redis lock (`SET NX PX`, renewed every 3 s) and runs the simulator. If it dies, the other takes over within about 10 s and resumes the same game from the DB. Both hubs subscribe to the match channel. Admin commands sent to the non-leader are forwarded over the bus (`202`). `test/scaleout.test.js` runs two real instances through fan-out, shared rate limits, forwarded admin commands and a leader failover. *It uses a small in-test Redis server; the path has not been run against a real Redis.*
 
 **G2 Innings summary.** When an innings ends, code picks 3 highlights (top bat, best bowler, biggest over). The LLM may only reword the headline, and that text must pass the grounding check. The summary is saved and pushed as a `summary` event.
 
@@ -115,7 +115,7 @@ Without `since`, the client gets only live events from now on. With `since`, it 
 
 1. The client keeps `lastSeq`, the highest `seq` it has applied, and persists it. On reconnect it opens `/ws?matchId=demo&since=<lastSeq>`, using exponential backoff with jitter. It also force-reconnects if no message arrives for 12 s, when the network comes back, and when the tab becomes visible.
 2. The server adds the socket to the match room in **syncing** mode. Live events for that socket are buffered, not sent.
-3. It reads `seq > since` from the DB in pages of 500 and sends them in order. Balls are **committed before they are published**, so the DB is never behind the bus.
+3. It reads `seq > since` (from memory if recent, else from the DB) and sends the balls in order, 500 at a time, waiting for a slow client to catch up before sending more. Balls are **committed before they are published**, so the DB is never behind the bus.
 4. It flushes the buffer, **skipping any ball with `seq ≤ last sent`**, then switches the socket to live and sends `replay_done`.
 
 The result: every ball arrives exactly once, in order, missed ones before live ones, without any locks. The client also drops duplicates by `seq` as a second line of defence. A contract test drops a client, lets about 6 balls pass, reconnects and checks the feed is contiguous with replayed balls before live ones. `GET /balls?since=` gives the same guarantee over HTTP.
@@ -175,11 +175,14 @@ See [docs/ux-performance-checklist.md](docs/ux-performance-checklist.md) for the
 
 ## Configuration
 
-See `.env.example`. Key settings: `BALL_INTERVAL_MS` (default 2500, capped at 3000 by the admin `speed` action), `MATCH_OVERS` (default 10, a T10 demo so innings change often), `GROQ_API_KEY` / `GEMINI_API_KEY` / `OPENROUTER_API_KEY`, `REDIS_URL`, `ADMIN_EMAIL` / `ADMIN_PASSWORD`, `JWT_SECRET`.
+See `.env.example`. Key settings: `BALL_INTERVAL_MS` (default 2500, capped at 3000 by the admin `speed` action), `MATCH_OVERS` (default 10, a T10 demo so innings change often), `GROQ_API_KEY` / `GEMINI_API_KEY` / `OPENROUTER_API_KEY`, `REDIS_URL`, `REPLAY_MAX_BALLS`, `LLM_COMMENTARY_GAP_MS`, `ADMIN_EMAIL` / `ADMIN_PASSWORD`, `JWT_SECRET`.
 
 ## Tests
 
-`npm test` runs 75 tests in about 3 minutes.
+`npm test` runs 97 tests in about 20 seconds (files run in parallel).
+
+- `test/regression.test.js`: one test per bug found in the pre-submission audit. See [docs/engineering-log.md](docs/engineering-log.md) for what broke and why.
+- `test/scaleout.test.js`: two instances sharing one database over the Redis bus.
 
 - `test/unit.cricket.test.js`: scoring rules, chase maths, prediction scoring, engine consistency over a full game, restart replay.
 - `test/unit.ai.test.js`: grounding guard, commentary fallback, moderation (abuse caught, false positives such as "grapes" and "Dickson" allowed), Ask refusals, summary highlights, rate limiter.
