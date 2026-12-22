@@ -236,6 +236,8 @@ function onBall(b, { live }) {
   if (b.seq <= S.lastSeq) return; // duplicate (e.g. replay overlap)
   if (S.game !== b.game) {
     // a new game started in the loop
+    const ended = S.meta && S.balls.length ? buildScorecard(S.balls, S.meta) : null;
+    if (ended?.result && b.game === S.game + 1) S.prevResult = ended.result; // "Last game: ..." follows the loop
     S.game = b.game;
     S.balls = [];
     S.summaries = S.summaries.filter((s) => s.game >= b.game - 1);
@@ -245,7 +247,7 @@ function onBall(b, { live }) {
   S.lastSeq = b.seq;
   if (live && !S.catchingUp) {
     renderAll(b);
-    if (b.isWicket) { toast(`WICKET! ${b.playerOut} (${b.wicketKind})`, 'wicket'); if (!document.hidden) navigator.vibrate?.([90, 50, 90]); announce(`Wicket! ${b.playerOut} is out, ${b.wicketKind}. ${scoreSpeech()}`); }
+    if (b.isWicket) { toast(`WICKET! ${b.playerOut} (${b.wicketKind})`, 'wicket'); if (!document.hidden && navigator.userActivation?.hasBeenActive) navigator.vibrate?.([90, 50, 90]); announce(`Wicket! ${b.playerOut} is out, ${b.wicketKind}. ${scoreSpeech()}`); }
     else if ($('announceAll').checked || b.batRuns >= 4) announce(`${b.batRuns === 6 ? 'Six!' : b.batRuns === 4 ? 'Four!' : ballLabel(b)} ${scoreSpeech()}`);
   }
 }
@@ -270,13 +272,18 @@ function connect() {
     try { m = JSON.parse(ev.data); } catch { return; }
     switch (m.type) {
       case 'hello':
-        if (m.lastSeq < S.lastSeq) {
-          // the server's history is behind ours (database was reset): start over from the server's state
-          S.lastSeq = 0; S.balls = []; S.game = null;
+        if (m.lastSeq < S.lastSeq || m.truncated) {
+          // the server's history is behind ours (database was reset), or we were away so long that the
+          // replay starts mid-game: load the current game over REST, then connect from there
+          S.ws = null;
           ws.close();
-          loadInitial().catch(() => {});
+          S.lastSeq = 0; S.balls = []; S.game = null;
+          loadInitial().catch(() => {}).finally(() => { connect.timer = setTimeout(connect, 500); });
           return;
         }
+        // chat isn't replayed over the socket: after a drop, fetch what was said meanwhile
+        if (S.connectedOnce) loadChat();
+        S.connectedOnce = true;
         S.retry = 0;
         S.disconnectedAt = 0;
         S.catchingUp = m.replaying;
@@ -397,10 +404,11 @@ function renderHero() {
   }).join('');
   $('thisOver').setAttribute('aria-label', `This over: ${inn.currentOver.map((x) => x.label).join(', ') || 'no balls yet'}`);
 
-  if (!inn.complete && inn.striker) {
+  if (!inn.complete && (inn.striker || inn.nonStriker)) {
     const bat = (n) => inn.batting.find((b) => b.name === n);
     const s = bat(inn.striker); const ns = bat(inn.nonStriker);
-    $('batters').innerHTML = [s && `<span class="striker">${esc(s.name)} <b>${s.runs}</b> (${s.balls})<span class="sr-only"> on strike</span></span>`, ns && `<span>${esc(ns.name)} <b>${ns.runs}</b> (${ns.balls})</span>`].filter(Boolean).join('');
+    const incoming = '<span class="muted">New batter coming in</span>';
+    $('batters').innerHTML = [!s ? incoming : `<span class="striker">${esc(s.name)} <b>${s.runs}</b> (${s.balls})<span class="sr-only"> on strike</span></span>`, !ns ? incoming : `<span>${esc(ns.name)} <b>${ns.runs}</b> (${ns.balls})</span>`].join('');
     const bw = inn.bowling.find((b) => b.name === inn.bowler);
     $('bowlerLine').textContent = bw ? `${bw.name} ${bw.wickets}-${bw.runs} (${bw.overs})` : '';
   } else {
@@ -708,11 +716,19 @@ function renderBadge() { const b = $('chatBadge'); b.hidden = !S.chatUnread; b.t
 async function loadChat() {
   try {
     const { messages } = await api(`/api/matches/${MATCH}/chat`);
-    $('chatList').innerHTML = '';
+    if (chatIds.size && S.tab !== 'chat') {
+      S.chatUnread += messages.filter((m) => !chatIds.has(m.id)).length;
+      renderBadge();
+    }
+    const l = $('chatList');
+    const atBottom = l.scrollHeight - l.scrollTop - l.clientHeight < 60;
+    l.innerHTML = '';
     chatIds.clear();
     for (const m of messages) { chatIds.add(m.id); $('chatList').insertAdjacentHTML('beforeend', chatItem(m)); }
     $('chatEmpty').hidden = messages.length > 0;
+    if (S.tab === 'chat' && atBottom) scrollChat();
   } catch {
+    if (chatIds.size) return; // a failed refresh: keep the messages we have
     $('chatEmpty').hidden = false;
     $('chatEmpty').textContent = "Couldn't load chat history.";
   }

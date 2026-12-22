@@ -9,7 +9,7 @@
   --accent-strong: #c62834;
   /* result chips carry white text: fixed colours that pass AA in both themes */
   --chip-4: #1f6feb; --chip-6: #8a3ffc; --chip-w: #c62834; --chip-x: #8a5a00; /* white text on it passes WCAG AA (5.4:1) */
-  --good: #1a8f4c;
+  --good: #147a3f; /* 5.4:1 on white */
   --four: #1f6feb;
   --six: #8a3ffc;
   --wicket: #d1242f;

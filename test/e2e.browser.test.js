@@ -135,21 +135,25 @@ test('sign-up validates on the client, then creates the account', { skip }, asyn
 test('predict: pick a bucket, lock it, see the fan split', { skip }, async () => {
   await page.click('#tab-predict');
   await page.waitForFunction(() => document.querySelector('#predictBox .bucket') || /final over/.test(document.querySelector('#predictBox').textContent), { timeout: 10_000 });
-  // during the final over predictions are closed; wait for the next window
-  await page.waitForFunction(() => document.querySelector('#predictBox .bucket:not(:disabled)'), { timeout: 20_000 });
+  // Hold the match while predictions are open, so the next over can't start halfway through the checks.
+  // (They are closed during the final over: let the match run on until the window is open again.)
+  const sim = srv.sims.get('demo');
+  for (let open = false; !open;) {
+    await page.waitForFunction(() => document.querySelector('#predictBox .bucket:not(:disabled)'), { timeout: 20_000 });
+    sim.pause();
+    await new Promise((r) => setTimeout(r, 200)); // the last ball reaches the page
+    open = await page.evaluate(() => !!document.querySelector('#predictBox .bucket:not(:disabled)'));
+    if (!open) sim.resume();
+  }
   await page.click('#predictBox .bucket[data-bucket="6-10"]');
   assert.equal(await page.$eval('#predictBox .bucket[data-bucket="6-10"]', (b) => b.getAttribute('aria-pressed')), 'true');
   await page.click('#predictSubmit');
   await page.waitForFunction(() => /Locked in/.test(document.querySelector('#predictBox').textContent) || document.querySelector('#predictError')?.textContent, { timeout: 5000 });
-  const err = await page.$eval('#predictBox', (b) => b.querySelector('#predictError')?.textContent || '');
-  if (err) {
-    // the over started between click and request (423): the UI says so and offers the next over
-    assert.match(err, /locked|started|open/i);
-    return;
-  }
+  assert.equal(await page.$eval('#predictBox', (b) => b.querySelector('#predictError')?.textContent || ''), '');
   await sel('#predictBox .split');
   assert.match(await text('#predictBox .split'), /How 1 fan picked/);
   await page.waitForFunction(() => document.querySelectorAll('#myPredictions li b').length >= 1, { timeout: 5000 });
+  sim.resume();
 });
 
 test('chat: counter, send, own message styling', { skip }, async () => {
@@ -189,6 +193,18 @@ test('offline: banner with the saved time, then recovers when back online', { sk
   errors.length = 0; // requests failing while offline are expected
 });
 
+test('dropped connection: chat sent while a fan was away is there when they return, and the badge counts it', { skip }, async () => {
+  await page.click('#tab-live');
+  const post = async (url, body, token) => (await fetch(base + url, { method: 'POST', headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) }, body: JSON.stringify(body) })).json();
+  const { token } = await post('/api/auth/signup', { email: 'away@test.dev', password: 'password123', name: 'Other Fan' });
+  const unread = () => page.$eval('#chatBadge', (b) => (b.hidden ? 0 : Number(b.textContent)));
+  const before = await unread();
+  for (const ws of srv.hub.wss.clients) ws.terminate(); // the client waits at least 350 ms before it reconnects
+  await post('/api/matches/demo/chat', { text: 'said while you were away' }, token);
+  await page.waitForFunction(() => document.querySelector('#chatList').textContent.includes('said while you were away'), { timeout: 10_000 });
+  assert.equal(await unread(), before + 1);
+});
+
 test('mobile: no horizontal scroll, header fits, touch targets are at least 36px', { skip }, async () => {
   await page.setViewport({ width: 375, height: 812, isMobile: true, hasTouch: true });
   await page.reload({ waitUntil: 'domcontentloaded' });
@@ -210,6 +226,10 @@ test('mobile: no horizontal scroll, header fits, touch targets are at least 36px
 });
 
 test('accessibility: no serious or critical axe violations on any panel, in both themes', { skip }, async () => {
+  // show every kind of result (+10, +3, +0, void), not just whatever this run happened to score
+  const db = srv.store.db;
+  const add = db.prepare("INSERT INTO predictions (match_id, user_id, game, innings, over_no, bucket, status, actual_runs, points, created_at) SELECT 'demo', id, 0, 1, ?, '6-10', ?, 8, ?, 0 FROM users WHERE role = 'fan'");
+  [['scored', 10], ['scored', 3], ['scored', 0], ['void', 0]].forEach(([status, points], i) => add.run(i + 1, status, points));
   // contrast is judged on the settled UI, not on a row caught halfway through its fade-in
   await page.emulateMediaFeatures([{ name: 'prefers-reduced-motion', value: 'reduce' }]);
   for (const theme of ['light', 'dark']) {
@@ -219,6 +239,7 @@ test('accessibility: no serious or critical axe violations on any panel, in both
     for (const tab of ['live', 'card', 'predict', 'leaders', 'chat', 'ask']) {
       await page.click(`#tab-${tab}`);
       await new Promise((r) => setTimeout(r, 250));
+      if (tab === 'predict') await sel('#myPredictions .p10');
       const v = await axe('body');
       assert.deepEqual(v, [], `${theme} theme, ${tab} tab`);
     }
