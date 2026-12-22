@@ -137,6 +137,35 @@ test('LLM failover: a provider that hangs leaves time for the next one', async (
   } finally { globalThis.fetch = realFetch; }
 });
 
+test('LLM: commentary never spends the Groq quota when there is another provider; Ask and moderation use Groq first', async () => {
+  const used = [];
+  globalThis.fetch = async (url, o) => {
+    const groq = url.includes('groq');
+    used.push(groq ? 'groq' : 'gemini');
+    if (groq) assert.equal(JSON.parse(o.body).reasoning_effort, 'none');
+    return { ok: true, status: 200, json: async () => (groq ? { choices: [{ message: { content: 'hi' } }] } : { candidates: [{ content: { parts: [{ text: 'hi' }] } }] }) };
+  };
+  try {
+    const both = new LLM({ groqKey: 'g', geminiKey: 'k', timeoutMs: 500 }, quiet);
+    await both.complete({ system: 's', user: 'u', lane: 'background' });
+    await both.complete({ system: 's', user: 'u' });
+    await new LLM({ groqKey: 'g', timeoutMs: 500 }, quiet).complete({ system: 's', user: 'u', lane: 'background' });
+    assert.deepEqual(used, ['gemini', 'groq', 'groq']);
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test('LLM: a retired model (404) is skipped after one try, and the backup answers', async () => {
+  let groqCalls = 0;
+  globalThis.fetch = async (url) => (url.includes('groq')
+    ? (groqCalls++, { ok: false, status: 404 })
+    : { ok: true, status: 200, json: async () => ({ candidates: [{ content: { parts: [{ text: 'from gemini' }] } }] }) });
+  try {
+    const llm = new LLM({ groqKey: 'g', geminiKey: 'k', timeoutMs: 500 }, quiet);
+    for (let i = 0; i < 3; i++) assert.equal(await llm.complete({ system: 's', user: 'u' }), 'from gemini');
+    assert.equal(groqCalls, 1);
+  } finally { globalThis.fetch = realFetch; }
+});
+
 test('commentary: balls close together share one call; each line is checked against its own ball', async () => {
   const calls = [];
   const llm = { available: true, complete: async ({ user }) => { const l = JSON.parse(user); calls.push(l.length); return l.map((f) => (f.id === 2 ? '2|His 9999th run!' : f.id === 3 ? '' : `${f.id}|Lovely from ${f.batter}`)).join('\n'); } };

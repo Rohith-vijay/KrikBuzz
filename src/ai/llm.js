@@ -9,11 +9,13 @@
  *  - two lanes with separate breakers: "background" (commentary, summaries) and
  *    "interactive" (moderation, Ask). When commentary hits a rate limit, only
  *    commentary backs off; chat moderation keeps its AI check.
+ *    Groq answers fastest but its free plan allows only 100 requests a day, so when
+ *    another provider is configured Groq is kept for the interactive lane.
  * With no API key configured, `available` is false and every feature runs on
  * its deterministic path (the app is fully functional offline).
  */
 const DEFAULT_MODELS = {
-  groq: 'llama-3.1-8b-instant',
+  groq: 'qwen/qwen3.8-27b', // ~150 ms a reply; llama-3.1-8b-instant was retired by Groq
   // 2.x models are closed to new keys; the -latest alias keeps tracking the current lite model
   gemini: 'gemini-flash-lite-latest',
   openrouter: 'meta-llama/llama-3.1-8b-instruct',
@@ -49,7 +51,13 @@ export class LLM {
 
   availableFor(lane) {
     const now = Date.now();
-    return this.providers.some((p) => now >= this.breaker(p, lane).openUntil);
+    return this.chain(lane).some((p) => now >= this.breaker(p, lane).openUntil);
+  }
+
+  /** Providers to try for a lane, in order. */
+  chain(lane) {
+    const others = this.providers.filter((p) => p.name !== 'groq');
+    return lane === 'background' && others.length ? others : this.providers;
   }
 
   breaker(p, lane) { return lane === 'background' ? p.background : p; }
@@ -74,11 +82,12 @@ export class LLM {
     let lastErr = new Error('llm unavailable');
     try {
       let tried = 0;
-      for (const [i, p] of this.providers.entries()) {
+      const chain = this.chain(lane);
+      for (const [i, p] of chain.entries()) {
         const br = this.breaker(p, lane);
         if (Date.now() < br.openUntil || overall.aborted) continue;
         // a provider that hangs (Gemini sometimes takes 15 s) must leave time for the next one
-        const hasBackup = this.providers.slice(i + 1).some((q) => Date.now() >= this.breaker(q, lane).openUntil);
+        const hasBackup = chain.slice(i + 1).some((q) => Date.now() >= this.breaker(q, lane).openUntil);
         const signal = hasBackup ? AbortSignal.any([overall, AbortSignal.timeout(budget * 0.6)]) : overall;
         if (tried++) this.stats.failovers++;
         try {
@@ -94,12 +103,16 @@ export class LLM {
           if (e.blocked) { br.failures = 0; throw e; }
           lastErr = e;
           this.stats.lastError = `${p.name}: ${e.name === 'TimeoutError' ? 'timeout' : e.message}`.slice(0, 160);
-          // over quota: background work steps aside at once and leaves what is left to the fans
-          const overQuota = lane === 'background' && e.status === 429;
-          if (++br.failures >= 3 || overQuota) {
-            br.openUntil = Date.now() + (overQuota ? 60_000 : 30_000);
+          br.failures++;
+          let pause = br.failures >= 3 ? 30 : 0;
+          // over quota: commentary steps aside at once, and nothing keeps asking when there is a backup
+          if (e.status === 429 && (lane === 'background' || hasBackup)) pause = 60;
+          // bad key or retired model: retrying every call can't fix that
+          if ([401, 403, 404].includes(e.status)) pause = 600;
+          if (pause) {
+            br.openUntil = Date.now() + pause * 1000;
             br.failures = 0;
-            this.log.warn?.(`LLM ${p.name} (${lane}) circuit open for ${overQuota ? 60 : 30}s: ${e.message}`);
+            this.log.warn?.(`LLM ${p.name} (${lane}) circuit open for ${pause}s: ${e.message}`);
           }
         }
       }
@@ -124,6 +137,8 @@ export class LLM {
         model: p.model,
         max_tokens: maxTokens,
         temperature,
+        // these models "think" by default, which would use up the token limit before any answer
+        ...(isGroq && p.model.startsWith('qwen/') ? { reasoning_effort: 'none' } : {}),
         messages: [
           { role: 'system', content: system },
           { role: 'user', content: user },

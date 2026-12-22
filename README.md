@@ -3,14 +3,14 @@
 A real-time cricket match centre for phones. It has a live scoreboard, a ball-by-ball feed with AI commentary, next-over predictions with a live leaderboard, moderated fan chat and "Ask the match". A built-in simulator keeps a demo match (`id = demo`) live forever. It bowls one ball every 2.5 s, and the games loop.
 
 - **Stack:** Node 22+ (24 recommended), Express 5, `ws`, SQLite (Node's built-in `node:sqlite`, WAL), optional Redis (ioredis), vanilla JS PWA (no build step).
-- **LLM:** Gemini (`gemini-flash-lite-latest`), Groq or OpenRouter. With several keys it fails over between them inside one call. **Without a key, everything still works** on deterministic paths: template commentary, a rule-based "Ask", and a word-list moderator.
+- **LLM:** Gemini (`gemini-flash-lite-latest`), Groq or OpenRouter. With several keys it fails over between them inside one call; Groq (fast, small daily quota) is then kept for moderation and Ask, and commentary uses the others. **Without a key, everything still works** on deterministic paths: template commentary, a rule-based "Ask", and a word-list moderator.
 - **Teams and players are fictional.**
 
 ```
 npm install
 cp .env.example .env      # optional: add GEMINI_API_KEY / GROQ_API_KEY (loaded automatically)
 npm start                 # http://localhost:3000
-npm test                  # 99 tests: unit, API contract, scale-out, regressions, and real-Chrome end-to-end
+npm test                  # 101 tests: unit, API contract, scale-out, regressions, and real-Chrome end-to-end
 npm run test:e2e          # just the browser suite (uses your installed Chrome; set CHROME_PATH if needed)
 npm run load -- http://localhost:3000 50 30    # 50 WebSocket fans for 30 s
 ```
@@ -179,7 +179,7 @@ See `.env.example`. Key settings: `BALL_INTERVAL_MS` (default 2500, capped at 30
 
 ## Tests
 
-`npm test` runs 99 tests in about 20 seconds (files run in parallel).
+`npm test` runs 101 tests in about 20 seconds (files run in parallel).
 
 - `test/regression.test.js`: one test per bug found in the pre-submission audit. See [docs/engineering-log.md](docs/engineering-log.md) for what broke and why.
 - `test/scaleout.test.js`: two instances sharing one database over the Redis bus.
