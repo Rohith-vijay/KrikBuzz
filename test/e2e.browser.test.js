@@ -181,6 +181,57 @@ test('ask: a suggested question gets a data-backed answer; a stranger is refused
   await page.waitForFunction(() => /isn't playing/.test(document.querySelector('#answers li .a').textContent), { timeout: 5000 });
 });
 
+test('voice: a spoken question is answered; unrecognised speech says so', { skip }, async () => {
+  const p = await browser.newPage();
+  // Chrome's recogniser is an online service: stand in for it, and test what the app does with its events
+  await p.evaluateOnNewDocument(() => {
+    window.__say = null;
+    window.SpeechRecognition = window.webkitSpeechRecognition = class {
+      start() {
+        setTimeout(() => {
+          if (window.__say) this.onresult({ results: [Object.assign([{ transcript: window.__say }], { isFinal: true })] });
+          this.onend();
+        }, 50);
+      }
+
+      stop() {}
+    };
+  });
+  await p.goto(`${base}/#ask`);
+  await p.waitForSelector('#micBtn', { visible: true });
+  await p.click('#micBtn');
+  await p.waitForFunction(() => /Didn't catch that/.test(document.querySelector('#toasts').textContent), { timeout: 5000 });
+  await p.evaluate(() => { window.__say = 'who is the top scorer'; });
+  await p.click('#micBtn');
+  await p.waitForFunction(() => /scorer|scored/i.test(document.querySelector('#answers li .a')?.textContent || ''), { timeout: 5000 });
+  assert.equal(await p.$eval('#micBtn', (b) => b.classList.contains('listening')), false);
+  await p.close();
+});
+
+test('push: a wicket message from the push service becomes a notification', { skip }, async () => {
+  await browser.defaultBrowserContext().overridePermissions(base, ['notifications']);
+  const cdp = await page.createCDPSession();
+  const registered = new Promise((r) => { cdp.on('ServiceWorker.workerRegistrationUpdated', ({ registrations }) => registrations[0] && r(registrations[0].registrationId)); });
+  await cdp.send('ServiceWorker.enable');
+  await page.evaluate(async () => { await navigator.serviceWorker.ready; });
+  // getNotifications() is always empty in automated Chrome, so record what the worker successfully shows
+  const worker = await (await browser.waitForTarget((t) => t.type() === 'service_worker')).worker();
+  await worker.evaluate(() => {
+    self.shown = [];
+    const show = self.registration.showNotification.bind(self.registration);
+    self.registration.showNotification = async (title, o) => { await show(title, o); self.shown.push(`${title} | ${o.body}`); };
+  });
+  const data = JSON.stringify({ title: 'WICKET! Arjun Rao is out', body: 'Bowled him!', tag: 'wicket-demo', url: '/?match=demo' });
+  await cdp.send('ServiceWorker.deliverPushMessage', { origin: base, registrationId: await registered, data });
+  let shown = [];
+  for (let i = 0; i < 40 && !shown.length; i++) {
+    await new Promise((r) => setTimeout(r, 100));
+    shown = await worker.evaluate(() => self.shown);
+  }
+  assert.deepEqual(shown, ['WICKET! Arjun Rao is out | Bowled him!']);
+  await cdp.detach();
+});
+
 test('offline: banner with the saved time, then recovers when back online', { skip }, async () => {
   await page.click('#tab-live');
   await page.setOfflineMode(true);

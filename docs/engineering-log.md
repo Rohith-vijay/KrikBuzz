@@ -28,10 +28,12 @@ Audit of 22 Dec 2026. The 75 tests that existed were all green. These bugs were 
 - A ball whose AI line was lost in a restart had no commentary. The template line is now stored with the ball.
 - Chat sent while a fan was disconnected never appeared until a reload (browser test). "Last game" went stale when a new game began (no test).
 - The green "+10" on a correct prediction failed WCAG AA contrast in the light theme. The axe audit only caught it when the test fan happened to guess right, so it now always shows every kind of result.
+- The Wicket alerts button looked dead while the browser registered with its push service (over 25 s in a fresh Chrome profile), voice Ask stopped silently when speech was not recognised, and failed push sends were not logged. All three now say what is happening.
 - Anyone could register any URL for push, and the server would call it on every wicket. Only real push services are accepted now.
 
 ## Known limits
 
 - **Gemini alone still has slow spells.** In a 45 s run at match pace (before the failover change) 10 of 18 balls got an AI line and 2 of 3 moderation checks timed out and used the word list. A second provider key (`GROQ_API_KEY`) is the intended remedy; failover is tested with fake providers only.
 - **Redis mode** is tested with two real app instances and the real `ioredis` client, against a small in-test Redis server. It has not been run against a real Redis, and the Docker files have not been built.
+- **Wicket push** was checked end to end once: server, Google's push service, Chrome's service worker, on localhost. **Voice** is tested with a stand-in for Chrome's online recogniser; it has not been tried with a real voice.
 - **SQLite** means one machine. See "What breaks first at 100,000 fans" in the README.

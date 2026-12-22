@@ -10,7 +10,7 @@ A real-time cricket match centre for phones. It has a live scoreboard, a ball-by
 npm install
 cp .env.example .env      # optional: add GEMINI_API_KEY / GROQ_API_KEY (loaded automatically)
 npm start                 # http://localhost:3000
-npm test                  # 97 tests: unit, API contract, scale-out, regressions, and real-Chrome end-to-end
+npm test                  # 99 tests: unit, API contract, scale-out, regressions, and real-Chrome end-to-end
 npm run test:e2e          # just the browser suite (uses your installed Chrome; set CHROME_PATH if needed)
 npm run load -- http://localhost:3000 50 30    # 50 WebSocket fans for 30 s
 ```
@@ -179,7 +179,7 @@ See `.env.example`. Key settings: `BALL_INTERVAL_MS` (default 2500, capped at 30
 
 ## Tests
 
-`npm test` runs 97 tests in about 20 seconds (files run in parallel).
+`npm test` runs 99 tests in about 20 seconds (files run in parallel).
 
 - `test/regression.test.js`: one test per bug found in the pre-submission audit. See [docs/engineering-log.md](docs/engineering-log.md) for what broke and why.
 - `test/scaleout.test.js`: two instances sharing one database over the Redis bus.
@@ -189,7 +189,7 @@ See `.env.example`. Key settings: `BALL_INTERVAL_MS` (default 2500, capped at 30
 - `test/contract.edge.test.js`: gzip, malformed input, chat sanitising, simulate validation, a second admin-created match, fan split and `me` rank, WS unknown match (4404), garbage or future `since`, memory replay with commentary, simulator recovery after a conflicting write, and a full restart on the same DB (seq continues, game resumes, DB replay).
 - `test/unit.platform.test.js`: LLM failover inside one call, per-provider circuit breakers, the overall timeout and the concurrency cap (with a faked `fetch`); the stranger guard; chase pace; asset fingerprinting (import rewrite, CSP hash, change detection).
 - `test/contract.web.test.js`: security headers on every response, CSP hash matches the inline script, `no-cache` index with hashed URLs and 304s, immutable assets, gzip, SPA routes vs real 404s, PWA and robots files, telemetry aggregation and validation, Ask refusing a stranger.
-- `test/e2e.browser.test.js`: headless Chrome against a real server. Covers live streaming and the title score, keyboard tabs with deep links and Back, the theme toggle surviving a reload, sign-up validation, predicting with the fan split, chat counter, send and moderation, Ask, offline and recovery, mobile layout (no horizontal scroll, tap targets), an **axe-core audit of all six panels in both themes**, and zero JS errors or failed requests across the session.
+- `test/e2e.browser.test.js`: headless Chrome against a real server. Covers live streaming and the title score, keyboard tabs with deep links and Back, the theme toggle surviving a reload, sign-up validation, predicting with the fan split, voice Ask, wicket notifications, chat counter, send and moderation, Ask, offline and recovery, mobile layout (no horizontal scroll, tap targets), an **axe-core audit of all six panels in both themes**, and zero JS errors or failed requests across the session.
 - `test/contract.test.js`: boots the real server on a random port with a fast simulator and checks the whole API contract above, including WS replay and reconnect, 50-client fan-out within 1 s, prediction locking, scoring, duplicate and concurrent submits, chat 422/429, and admin-only simulate.
 - `scripts/loadtest.js <url> <clients> <seconds>`: run against the live link. Reports per-ball latency and gaps, and reconnects 10% of clients mid-run.
 

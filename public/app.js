@@ -804,6 +804,7 @@ if (SR) {
   mic.addEventListener('click', () => {
     if (rec) { rec.stop(); return; }
     rec = new SR();
+    let outcome = false; // got a question, or already told the fan why not
     rec.lang = 'en-IN';
     rec.interimResults = true;
     rec.maxAlternatives = 1;
@@ -812,10 +813,14 @@ if (SR) {
     rec.onresult = (ev) => {
       const r = ev.results[ev.results.length - 1];
       $('askInput').value = r[0].transcript;
-      if (r.isFinal) { ask.spoken = true; $('askForm').requestSubmit(); }
+      if (r.isFinal) { outcome = true; ask.spoken = true; $('askForm').requestSubmit(); }
     };
-    rec.onerror = (ev) => toast(ev.error === 'not-allowed' ? 'Microphone permission denied' : 'Voice input failed, try typing');
-    rec.onend = () => { rec = null; mic.classList.remove('listening'); mic.setAttribute('aria-label', 'Ask by voice'); };
+    rec.onerror = (ev) => {
+      outcome = true;
+      if (ev.error !== 'aborted') toast({ 'not-allowed': 'Microphone permission denied', 'no-speech': "Didn't hear anything, tap the mic to try again" }[ev.error] || 'Voice input failed, try typing');
+    };
+    rec.onend = () => {
+      if (!outcome) toast("Didn't catch that, tap the mic to try again"); rec = null; mic.classList.remove('listening'); mic.setAttribute('aria-label', 'Ask by voice'); };
     rec.start();
   });
 }
@@ -839,6 +844,9 @@ async function setupPwa() {
       return;
     }
     if ((await Notification.requestPermission()) !== 'granted') { toast('Notifications are blocked in your browser settings'); return; }
+    // the browser's push service can take many seconds the first time: show that something is happening
+    btn.disabled = true;
+    toast('Turning on wicket alerts…');
     try {
       const { publicKey } = await api('/api/push/key');
       const key = Uint8Array.from(atob(publicKey.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (publicKey.length % 4)) % 4)), (c) => c.charCodeAt(0));
@@ -848,6 +856,8 @@ async function setupPwa() {
       toast("Wicket alerts on: we'll ping you when a wicket falls");
     } catch (err) {
       toast(`Couldn't turn on alerts: ${err.message}`);
+    } finally {
+      btn.disabled = false;
     }
   });
 }

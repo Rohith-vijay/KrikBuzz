@@ -55,6 +55,7 @@ export class Push {
         this.sent++;
       } catch (e) {
         if (e.statusCode === 404 || e.statusCode === 410) this.unsubscribe(sub.endpoint);
+        else this.log.warn?.(`push failed: ${e.statusCode || ''} ${String(e.body || e.message).slice(0, 200)}`);
       }
     }));
   }
