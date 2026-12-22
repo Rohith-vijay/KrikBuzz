@@ -1,6 +1,7 @@
 import { advance, nextDelivery, replayState, TEAM_NAMES } from './cricket/engine.js';
-import { generateCommentary, templateCommentary } from './ai/commentary.js';
+import { Commentator, templateCommentary } from './ai/commentary.js';
 import { generateSummary } from './ai/summary.js';
+import { buildScorecard } from './cricket/scoreboard.js';
 
 /**
  * Drives one match: one delivery every `intervalMs`, forever (games loop).
@@ -9,8 +10,9 @@ import { generateSummary } from './ai/summary.js';
  * can never delay the next ball or the fan-out.
  */
 export class Simulator {
-  constructor({ matchId, store, bus, llm, push, intervalMs, logger = console, rng = Math.random }) {
+  constructor({ matchId, store, bus, llm, push, commentator, intervalMs, logger = console, rng = Math.random }) {
     Object.assign(this, { matchId, store, bus, llm, push, intervalMs, log: logger, rng });
+    this.commentator = commentator || new Commentator(llm);
     this.running = false;
     this.paused = false;
     this.timer = null;
@@ -26,7 +28,7 @@ export class Simulator {
   }
 
   start() {
-    if (this.running) return;
+    if (this.running) { if (this.paused) this.resume(); return; }
     this.init();
     this.running = true;
     this.paused = false;
@@ -81,6 +83,8 @@ export class Simulator {
     const d = nextDelivery(this.state, this.rng);
     const result = advance(this.state, d);
     const ball = { ...d, matchId: this.matchId, seq: this.seq + 1, ts: Date.now(), runs: d.batRuns + d.extras };
+    // stored with the ball, so every ball has a line even if we crash before the AI one arrives
+    ball.commentary = templateCommentary(ball);
 
     let scored;
     try {
@@ -105,21 +109,21 @@ export class Simulator {
         type: 'over_scored', ...scored, game: ball.game, leaderboard: this.store.leaderboard(this.matchId, 20), ts: Date.now(),
       }).catch(() => {});
     }
-    this.afterBall(msg, result).catch((e) => this.log.error?.('afterBall', e));
+    this.afterBall(msg, result, ball.commentary).catch((e) => this.log.error?.('afterBall', e));
     return msg;
   }
 
   /** Slow, optional work: never awaited by the ball loop. */
-  async afterBall(msg, result) {
-    const tasks = [this.commentate(msg)];
-    if (msg.isWicket && this.push) tasks.push(this.push.notifyWicket(this.matchId, msg, templateCommentary(msg)));
+  async afterBall(msg, result, template) {
+    const tasks = [this.commentate(msg, template)];
+    if (msg.isWicket && this.push) tasks.push(this.push.notifyWicket(this.matchId, msg, template));
     if (result.inningsEnded) tasks.push(this.summarise(msg));
     await Promise.allSettled(tasks);
   }
 
-  async commentate(msg) {
-    const { text, source } = await generateCommentary(this.llm, msg);
-    this.store.setCommentary(this.matchId, msg.seq, text);
+  async commentate(msg, template) {
+    const { text, source } = await this.commentator.line(msg, template);
+    if (text !== template) this.store.setCommentary(this.matchId, msg.seq, text);
     await this.bus.publish(this.matchId, { type: 'commentary', matchId: this.matchId, seq: msg.seq, text, source, ts: Date.now() });
   }
 
@@ -127,7 +131,6 @@ export class Simulator {
     const c = this.store.card(this.matchId);
     // the card may already show the next game's first ball; rebuild the game we just ended
     const balls = c.game === msg.game ? c.balls : this.store.gameBalls(this.matchId, msg.game);
-    const { buildScorecard } = await import('./cricket/scoreboard.js');
     const card = buildScorecard(balls, c.meta);
     const inn = card.innings[msg.innings - 1];
     if (!inn) return;

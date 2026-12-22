@@ -38,7 +38,6 @@ export class RedisBus extends EventEmitter {
     const { default: Redis } = await import('ioredis');
     this.pub = new Redis(this.url, { maxRetriesPerRequest: 2 });
     this.sub = new Redis(this.url, { maxRetriesPerRequest: 2 });
-    await this.sub.psubscribe('krikbuzz:match:*');
     this.sub.on('pmessage', (_p, channel, raw) => {
       try {
         this.emit('message', channel.slice('krikbuzz:match:'.length), JSON.parse(raw));
@@ -46,6 +45,7 @@ export class RedisBus extends EventEmitter {
         this.log.error('bad bus message', e);
       }
     });
+    await this.sub.psubscribe('krikbuzz:match:*');
   }
 
   async publish(matchId, msg) {
@@ -70,19 +70,23 @@ export class RedisBus extends EventEmitter {
     if (holder === this.instanceId) await this.pub.del(key);
   }
 
-  /** Sliding-window rate limit shared across instances. */
+  /** Sliding-window rate limit shared across instances. Refused hits are not counted (see MemoryLimiter). */
   async hit(key, limit, windowMs) {
     const now = Date.now();
     const k = `krikbuzz:rl:${key}`;
+    const member = `${now}-${Math.random()}`;
     const res = await this.pub
       .multi()
       .zremrangebyscore(k, 0, now - windowMs)
+      .zadd(k, now, member)
       .zcard(k)
-      .zadd(k, now, `${now}-${Math.random()}`)
+      .zrange(k, 0, 0, 'WITHSCORES')
       .pexpire(k, windowMs)
       .exec();
-    const count = res[1][1];
-    return { allowed: count < limit, count: count + 1, retryAfterMs: count < limit ? 0 : windowMs };
+    const count = Number(res[2][1]);
+    if (count <= limit) return { allowed: true, count, retryAfterMs: 0 };
+    await this.pub.zrem(k, member);
+    return { allowed: false, count, retryAfterMs: Math.max(1, Number(res[3][1][1]) + windowMs - now) };
   }
 
   async close() {

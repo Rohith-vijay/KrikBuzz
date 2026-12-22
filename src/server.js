@@ -8,6 +8,7 @@ import { makeAuth, MemoryLimiter } from './auth.js';
 import { LLM } from './ai/llm.js';
 import { SimulatorManager } from './simulator.js';
 import { Hub } from './hub.js';
+import { Commentator } from './ai/commentary.js';
 import { Push } from './push.js';
 import { createApp } from './app.js';
 import { TEAM_NAMES } from './cricket/engine.js';
@@ -42,9 +43,15 @@ export async function startServer(overrides = {}) {
     overs: cfg.matchOvers,
   });
 
-  const sims = new SimulatorManager({ store, bus, llm, push, intervalMs: cfg.ballIntervalMs, logger: log });
+  // AI commentary is only worth its quota when someone is watching. With Redis the fans may
+  // be on another instance, so there it always runs.
+  const commentator = new Commentator(llm, {
+    gapMs: cfg.llm.commentaryGapMs,
+    hasAudience: () => bus.kind !== 'local' || hub.stats.connections > 0,
+  });
+  const sims = new SimulatorManager({ store, bus, llm, push, commentator, intervalMs: cfg.ballIntervalMs, logger: log });
   const server = http.createServer();
-  const hub = new Hub({ server, store, bus, logger: log });
+  const hub = new Hub({ server, store, bus, logger: log, replayMax: cfg.replayMax });
   const app = createApp({ cfg, store, bus, auth, llm, sims, push, limiter, hub });
   server.on('request', app);
 
@@ -83,7 +90,10 @@ export async function startServer(overrides = {}) {
     sims.stopAll();
     if (wasLeader) await bus.releaseLeadership().catch(() => {});
     hub.close();
-    await new Promise((r) => server.close(r));
+    await new Promise((r) => {
+      server.close(r);
+      setTimeout(() => server.closeAllConnections(), 2000).unref(); // don't let one stuck request block a deploy
+    });
     await bus.close();
     db.close();
   };
@@ -91,6 +101,8 @@ export async function startServer(overrides = {}) {
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {
+  // a bug in one background task must not end the match for everyone
+  process.on('unhandledRejection', (e) => console.error('unhandled rejection', e));
   const handle = await startServer();
   const shutdown = async () => { await handle.close(); process.exit(0); };
   process.on('SIGINT', shutdown);

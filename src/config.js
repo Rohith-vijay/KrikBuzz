@@ -24,6 +24,20 @@ export function loadConfig(overrides = {}) {
     }
   }
 
+  // The default admin password is printed in the README, so production never uses it:
+  // without ADMIN_PASSWORD a random one is generated once and kept next to the database.
+  let adminPassword = env.ADMIN_PASSWORD;
+  const production = env.NODE_ENV === 'production';
+  if (!adminPassword && production) {
+    const f = path.join(dataDir, '.admin-password');
+    if (fs.existsSync(f)) adminPassword = fs.readFileSync(f, 'utf8').trim();
+    else {
+      adminPassword = crypto.randomBytes(18).toString('base64url');
+      fs.writeFileSync(f, adminPassword, { mode: 0o600 });
+      console.warn(`ADMIN_PASSWORD is not set: generated one, saved in ${f}`);
+    }
+  }
+
   return {
     port: int(env.PORT, 3000),
     dataDir,
@@ -31,10 +45,12 @@ export function loadConfig(overrides = {}) {
     jwtSecret,
     jwtTtl: env.JWT_TTL || '7d',
     adminEmail: (env.ADMIN_EMAIL || 'admin@krikbuzz.dev').toLowerCase(),
-    adminPassword: env.ADMIN_PASSWORD || 'admin12345',
+    adminPassword: adminPassword || 'admin12345',
+    adminPasswordManaged: !!adminPassword, // set by the operator: keep the stored hash in step with it
     ballIntervalMs: int(env.BALL_INTERVAL_MS, 2500),
     matchOvers: int(env.MATCH_OVERS, 10),
     autoStartDemo: env.AUTO_START_DEMO !== 'false',
+    replayMax: int(env.REPLAY_MAX_BALLS, 5000),
     redisUrl: env.REDIS_URL || '',
     instanceId: env.INSTANCE_ID || `${process.pid}-${crypto.randomBytes(3).toString('hex')}`,
     authLimitPerMin: int(env.AUTH_LIMIT_PER_MIN, 100),
@@ -47,6 +63,7 @@ export function loadConfig(overrides = {}) {
       openrouterKey: env.OPENROUTER_API_KEY || '',
       model: env.LLM_MODEL || '',
       timeoutMs: int(env.LLM_TIMEOUT_MS, 4000),
+      commentaryGapMs: int(env.LLM_COMMENTARY_GAP_MS, 5000),
       disabled: env.LLM_DISABLED === 'true',
     },
     vapid: {

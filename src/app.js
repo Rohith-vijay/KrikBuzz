@@ -11,9 +11,11 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const EMAIL_RE = /^[^\s@]{1,64}@[^\s@]{1,190}\.[^\s@]{2,}$/;
 
 const bad = (res, status, error, extra = {}) => res.status(status).json({ error, ...extra });
-// strip control / zero-width / bidi-override characters and collapse whitespace
+// Delete zero-width characters (they hide a word from moderation without showing a gap),
+// turn control and bidi-override characters into spaces, and collapse whitespace
 const clean = (v) => String(v ?? '')
   .normalize('NFC')
+  .replace(/[\u200B-\u200D\u2060\uFEFF]/g, '')
   .replace(/[\u0000-\u001F\u007F-\u009F\u200B-\u200F\u2028-\u202E\u2060-\u206F\uFEFF]/g, ' ')
   .replace(/\s+/g, ' ')
   .trim();
@@ -267,7 +269,8 @@ export function createApp({ cfg, store, bus, auth, llm, sims, push, limiter, hub
     if (action === 'speed' && (rawInterval === undefined || rawInterval === null)) return bad(res, 400, 'speed needs intervalMs');
     if (!store.match(id)) {
       if (action !== 'start') return bad(res, 404, 'Match not found');
-      const overs = Math.min(20, Math.max(1, Number(req.body?.overs) || cfg.matchOvers));
+      const overs = req.body?.overs == null ? cfg.matchOvers : Number(req.body.overs);
+      if (!Number.isInteger(overs) || overs < 1 || overs > 20) return bad(res, 400, 'overs must be an integer from 1 to 20');
       store.ensureMatch({ id, title: (clean(req.body?.title) || `Match ${id}`).slice(0, 80), teamA: 'Deccan Dynamos', teamB: 'Northern Strikers', overs });
     }
     const body = { action, intervalMs: rawInterval == null ? undefined : Number(rawInterval) };
@@ -325,6 +328,9 @@ export function createApp({ cfg, store, bus, auth, llm, sims, push, limiter, hub
   app.use((err, _req, res, _next) => {
     if (err.type === 'entity.parse.failed') return bad(res, 400, 'Invalid JSON body');
     if (err.type === 'entity.too.large') return bad(res, 413, 'Body too large');
+    // other client mistakes (malformed %-escapes, unsupported charset...) are 4xx, not server errors
+    const status = err.status || err.statusCode;
+    if (status >= 400 && status < 500) return bad(res, status, 'Bad request');
     console.error(err);
     bad(res, 500, 'Internal server error');
   });

@@ -2,6 +2,8 @@ import { WebSocketServer } from 'ws';
 
 const MAX_BUFFERED = 2 * 1024 * 1024; // a fan this far behind is dropped and replays on reconnect
 const REPLAY_PAGE = 500;
+const REPLAY_HIGH_WATER = 256 * 1024; // pause a replay until the client has drained below this
+const REPLAY_STALL_MS = 30_000; // a client that drains nothing for this long is gone
 const INTERNAL = new Set(['control']);
 const RECENT_MAX = 1500; // last N balls per match kept in memory for cheap reconnect replay
 
@@ -25,7 +27,8 @@ const RECENT_MAX = 1500; // last N balls per match kept in memory for cheap reco
  * database. Older `since` values fall back to paged DB reads.
  */
 export class Hub {
-  constructor({ server, store, bus, logger = console }) {
+  constructor({ server, store, bus, logger = console, replayMax = 5000 }) {
+    this.replayMax = replayMax;
     this.store = store;
     this.bus = bus;
     this.log = logger;
@@ -35,9 +38,12 @@ export class Hub {
     this.wss = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: 4096 });
 
     server.on('upgrade', (req, socket, head) => {
-      const url = new URL(req.url, 'http://x');
-      if (url.pathname !== '/ws') { socket.destroy(); return; }
-      this.wss.handleUpgrade(req, socket, head, (ws) => this.onConnect(ws, url));
+      // anyone can send any request line ("GET //"): a parse error here must not take the process down
+      const url = URL.canParse(req.url, 'http://x') ? new URL(req.url, 'http://x') : null;
+      if (url?.pathname !== '/ws') { socket.destroy(); return; }
+      this.wss.handleUpgrade(req, socket, head, (ws) => {
+        this.onConnect(ws, url).catch((e) => { this.log.error?.('ws connect failed', e); ws.terminate(); });
+      });
     });
 
     bus.on('message', (matchId, msg) => this.broadcast(matchId, msg));
@@ -58,6 +64,7 @@ export class Hub {
   }
 
   async onConnect(ws, url) {
+    ws.on('error', () => {}); // 'close' always follows and does the clean-up
     const matchId = url.searchParams.get('matchId') || 'demo';
     const sinceRaw = url.searchParams.get('since');
     if (!this.store.match(matchId)) {
@@ -81,21 +88,29 @@ export class Hub {
     ws.lastSent = 0;
     this.join(matchId, ws);
     ws.on('close', () => this.leave(matchId, ws));
-    ws.on('error', () => this.leave(matchId, ws));
 
     const lastSeq = this.store.maxSeq(matchId);
     const replay = sinceRaw !== null && sinceRaw !== '';
     let since = replay ? Math.max(0, Number.parseInt(sinceRaw, 10) || 0) : lastSeq;
-    this.send(ws, JSON.stringify({ type: 'hello', matchId, lastSeq, since, replaying: replay && since < lastSeq, score: this.store.score(matchId), ts: Date.now() }));
+    // The demo match never ends (~35,000 balls a day). A client more than replayMax balls behind
+    // gets the most recent replayMax, contiguous, and is told so; GET /balls?since= pages all of it.
+    const truncated = replay && lastSeq - since > this.replayMax;
+    if (truncated) since = lastSeq - this.replayMax;
+    ws.lastSent = Math.min(since, lastSeq); // the client already has everything up to here
+    this.send(ws, JSON.stringify({
+      type: 'hello', matchId, lastSeq, since, replaying: replay && since < lastSeq, ...(truncated ? { truncated } : {}),
+      score: this.store.score(matchId), ts: Date.now(),
+    }));
 
     try {
       // 2a. replay from memory when the window covers `since`
       const ring = this.recent.get(matchId);
       if (replay && ring?.length && since >= ring[0].seq - 1) {
-        for (const b of ring) {
-          if (b.seq <= since) continue;
-          this.send(ws, JSON.stringify({ ...b, replay: true }));
-          ws.lastSent = b.seq;
+        const missed = ring.filter((b) => b.seq > since); // a copy: the ring moves on while we wait for a slow client
+        for (let i = 0; i < missed.length; i++) {
+          if (i && i % REPLAY_PAGE === 0) await this.drained(ws);
+          this.send(ws, JSON.stringify({ ...missed[i], replay: true }));
+          ws.lastSent = missed[i].seq;
         }
         this.stats.replayMemory++;
       } else if (replay) this.stats.replayDb++;
@@ -106,9 +121,8 @@ export class Hub {
         for (const b of page) this.send(ws, JSON.stringify({ type: 'ball', ...b, replay: true }));
         if (page.length) { since = page[page.length - 1].seq; ws.lastSent = since; }
         if (page.length < REPLAY_PAGE) break;
-        await new Promise((r) => setImmediate(r)); // let live traffic flow between pages
+        await this.drained(ws); // let live traffic flow, and never outrun a slow phone
       }
-      if (!replay) ws.lastSent = lastSeq;
       // 3. flush what arrived meanwhile, skipping duplicates
       for (const { msg, str } of ws.buffer) this.deliver(ws, msg, str);
       ws.buffer = null;
@@ -117,6 +131,18 @@ export class Hub {
     } catch (e) {
       this.log.error?.('replay failed', e);
       ws.close(1011, 'replay failed');
+    }
+  }
+
+  /** Backpressure for replays: resolve once the client has taken most of what we already sent. */
+  async drained(ws) {
+    await new Promise((r) => setImmediate(r));
+    let left = ws.bufferedAmount;
+    let progressAt = Date.now();
+    while (ws.readyState === ws.OPEN && ws.bufferedAmount > REPLAY_HIGH_WATER) {
+      await new Promise((r) => setTimeout(r, 20));
+      if (ws.bufferedAmount < left) { left = ws.bufferedAmount; progressAt = Date.now(); }
+      else if (Date.now() - progressAt > REPLAY_STALL_MS) ws.terminate();
     }
   }
 

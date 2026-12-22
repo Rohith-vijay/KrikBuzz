@@ -111,7 +111,7 @@ export class Store {
       this.q.insertBall.run(
         ball.matchId, ball.seq, ball.game, ball.innings, ball.over, ball.ballInOver, ball.battingTeam, ball.bowlingTeam,
         ball.batter, ball.nonStriker, ball.bowler, ball.batRuns, ball.extras, ball.extraType, ball.isLegal ? 1 : 0,
-        ball.isWicket ? 1 : 0, ball.wicketKind, ball.playerOut, null, ball.ts,
+        ball.isWicket ? 1 : 0, ball.wicketKind, ball.playerOut, ball.commentary ?? null, ball.ts,
       );
       let scored = null;
       if (overCompleted) {

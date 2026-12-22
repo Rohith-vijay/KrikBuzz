@@ -38,6 +38,10 @@ export function makeAuth({ store, cfg }) {
   async function seedAdmin() {
     const email = cfg.adminEmail;
     const existing = store.userByEmail(email);
+    if (existing && cfg.adminPasswordManaged && !(await bcrypt.compare(cfg.adminPassword, existing.password_hash))) {
+      // the operator changed ADMIN_PASSWORD on a database that already has the account
+      store.q.setPassword.run(await bcrypt.hash(cfg.adminPassword, 10), existing.id);
+    }
     if (!existing) {
       store.createUser({ email, passwordHash: await bcrypt.hash(cfg.adminPassword, 10), name: 'Match Admin', role: 'admin' });
     } else if (existing.role !== 'admin') {
@@ -49,16 +53,20 @@ export function makeAuth({ store, cfg }) {
   return { sign, publicUser, optional, required, role, seedAdmin, dummyHash, hash: (p) => bcrypt.hash(p, 10), compare: bcrypt.compare };
 }
 
-/** In-memory sliding-window limiter (per instance). */
+/**
+ * In-memory sliding-window limiter (per instance). Refused hits are not counted, so
+ * waiting for Retry-After always works, even for a fan who kept tapping Send.
+ */
 export class MemoryLimiter {
   constructor() { this.hits = new Map(); }
   async hit(key, limit, windowMs) {
     const now = Date.now();
     const arr = (this.hits.get(key) || []).filter((t) => t > now - windowMs);
-    arr.push(now);
+    const allowed = arr.length < limit;
+    if (allowed) arr.push(now);
     this.hits.set(key, arr);
     if (this.hits.size > 50_000) this.sweep(windowMs);
-    return { allowed: arr.length <= limit, count: arr.length, retryAfterMs: arr.length > limit ? arr[0] + windowMs - now : 0 };
+    return { allowed, count: arr.length, retryAfterMs: allowed ? 0 : arr[0] + windowMs - now };
   }
   sweep(windowMs) {
     const cutoff = Date.now() - windowMs;

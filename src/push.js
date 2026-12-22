@@ -2,6 +2,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import * as webpush from 'web-push';
 
+// The push services browsers actually use. Subscribing is open to guests, so without this list
+// anyone could register an arbitrary URL and have this server call it on every wicket.
+const PUSH_HOSTS = /(^|\.)(googleapis\.com|push\.services\.mozilla\.com|notify\.windows\.com|push\.apple\.com)$/;
+const isPushEndpoint = (u) => typeof u === 'string' && URL.canParse(u) && new URL(u).protocol === 'https:' && PUSH_HOSTS.test(new URL(u).hostname);
+
 /**
  * Web Push for wickets (bonus). VAPID keys come from env, or are generated
  * once and kept in the data directory. Sending is fire-and-forget from the
@@ -26,7 +31,7 @@ export class Push {
   }
 
   subscribe(matchId, sub) {
-    if (!sub?.endpoint || !/^https:\/\//.test(sub.endpoint) || !sub.keys?.p256dh || !sub.keys?.auth) {
+    if (!isPushEndpoint(sub?.endpoint) || !sub.keys?.p256dh || !sub.keys?.auth) {
       throw Object.assign(new Error('invalid push subscription'), { status: 400 });
     }
     this.store.savePush(matchId, { endpoint: sub.endpoint, keys: { p256dh: sub.keys.p256dh, auth: sub.keys.auth } });
