@@ -56,22 +56,100 @@ export function commentaryFacts(b) {
   };
 }
 
+const BATCH_SYSTEM = `You are a lively cricket TV commentator. The JSON is a list of deliveries, oldest first, each with an "id".
+For EACH delivery write one line (max 22 words) in the form id|commentary and nothing else.
+Use only the facts of that delivery. Do not mention any number, record, statistic or player that is not in it. No hashtags, no emojis, no quotes.`;
+
+/** A model line is shown only if every number in it is in that ball's own data. */
+function guard(raw, facts, fallback) {
+  const text = oneLine(raw, 180);
+  if (!text) return { text: fallback, source: 'template' };
+  if (!checkGrounded(text, facts).ok) return { text: fallback, source: 'template-guarded' };
+  return { text, source: 'llm' };
+}
+
 /**
- * Generates commentary off the hot path. Returns the text and its source.
+ * Generates commentary for one ball, off the hot path. Returns the text and its source.
  * Falls back to the template when the LLM is missing, slow, or ungrounded.
  */
-export async function generateCommentary(llm, b) {
-  const fallback = templateCommentary(b);
+export async function generateCommentary(llm, b, fallback = templateCommentary(b)) {
   if (!llm?.available) return { text: fallback, source: 'template' };
   const facts = commentaryFacts(b);
   try {
-    const raw = await llm.complete({ system: SYSTEM, user: JSON.stringify(facts), maxTokens: 60, temperature: 0.8, timeoutMs: 2500 });
-    const text = oneLine(raw, 180);
-    if (!text) return { text: fallback, source: 'template' };
-    // reject anything that states a number not in the ball data
-    if (!checkGrounded(text, facts).ok) return { text: fallback, source: 'template-guarded' };
-    return { text, source: 'llm' };
+    const raw = await llm.complete({ system: SYSTEM, user: JSON.stringify(facts), maxTokens: 60, temperature: 0.8, timeoutMs: 5000, lane: 'background' });
+    return guard(raw, facts, fallback);
   } catch {
     return { text: fallback, source: 'template' };
+  }
+}
+
+/** One LLM call for several balls. Each line is checked against its own ball; a missing line gets its template. */
+export async function generateBatch(llm, items) {
+  const facts = items.map(({ ball }) => commentaryFacts(ball));
+  const raw = await llm.complete({
+    system: BATCH_SYSTEM,
+    user: JSON.stringify(facts.map((f, i) => ({ id: i + 1, ...f }))),
+    maxTokens: 60 * items.length,
+    temperature: 0.8,
+    timeoutMs: 6000,
+    lane: 'background',
+  });
+  const lines = new Map();
+  for (const l of String(raw).split('\n')) {
+    const m = /^\s*(\d+)\s*\|\s*(.+)$/.exec(l);
+    if (m) lines.set(Number(m[1]), m[2]);
+  }
+  return items.map(({ template }, i) => guard(lines.get(i + 1), facts[i], template));
+}
+
+/**
+ * Every ball gets a line, within a free-tier quota. A ball every 2.5 s is 24 a minute,
+ * more than small LLM plans allow, so balls that arrive within `gapMs` of the last call
+ * share the next one: ~12 calls a minute however many matches are running.
+ * With nobody watching, balls keep their template line and cost nothing.
+ */
+export class Commentator {
+  constructor(llm, { gapMs = 5000, maxBatch = 8, hasAudience = () => true } = {}) {
+    Object.assign(this, { llm, gapMs, maxBatch, hasAudience });
+    this.queue = [];
+    this.busy = false;
+    this.lastCallAt = 0;
+    this.timer = null;
+  }
+
+  usable() {
+    if (!this.llm) return false;
+    return this.llm.availableFor ? this.llm.availableFor('background') : this.llm.available;
+  }
+
+  /** Resolves with { text, source }; never rejects. */
+  line(ball, template = templateCommentary(ball)) {
+    if (!this.usable() || !this.hasAudience()) return Promise.resolve({ text: template, source: 'template' });
+    return new Promise((resolve) => {
+      this.queue.push({ ball, template, resolve });
+      // a very fast simulator: the oldest balls settle for their template instead of piling up
+      while (this.queue.length > this.maxBatch) {
+        const old = this.queue.shift();
+        old.resolve({ text: old.template, source: 'template' });
+      }
+      this.schedule();
+    });
+  }
+
+  schedule() {
+    if (this.busy || this.timer || !this.queue.length) return;
+    this.timer = setTimeout(() => { this.timer = null; this.flush(); }, Math.max(0, this.lastCallAt + this.gapMs - Date.now()));
+    this.timer.unref?.(); // pending commentary never keeps a stopping server alive
+  }
+
+  async flush() {
+    const items = this.queue.splice(0);
+    this.busy = true;
+    this.lastCallAt = Date.now();
+    let out = null;
+    try { out = await generateBatch(this.llm, items); } catch { /* templates below */ }
+    items.forEach((it, i) => it.resolve(out?.[i] || { text: it.template, source: 'template' }));
+    this.busy = false;
+    this.schedule();
   }
 }

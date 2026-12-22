@@ -6,6 +6,9 @@
  *    deterministic fallback instead of queueing behind the LLM
  *  - failover: every configured provider is tried in order, each with its own
  *    circuit breaker (after 3 failures in a row it is skipped for 30 s)
+ *  - two lanes with separate breakers: "background" (commentary, summaries) and
+ *    "interactive" (moderation, Ask). When commentary hits a rate limit, only
+ *    commentary backs off; chat moderation keeps its AI check.
  * With no API key configured, `available` is false and every feature runs on
  * its deterministic path (the app is fully functional offline).
  */
@@ -38,51 +41,65 @@ export class LLM {
       model: (i === 0 && c.model) || DEFAULT_MODELS[name],
       failures: 0,
       openUntil: 0,
+      background: { failures: 0, openUntil: 0 },
     }));
   }
 
-  get available() {
+  get available() { return this.availableFor('interactive'); }
+
+  availableFor(lane) {
     const now = Date.now();
-    return this.providers.some((p) => now >= p.openUntil);
+    return this.providers.some((p) => now >= this.breaker(p, lane).openUntil);
   }
+
+  breaker(p, lane) { return lane === 'background' ? p.background : p; }
 
   get info() {
     return {
       provider: this.provider?.name || 'none',
       model: this.provider?.model || null,
-      chain: this.providers.map((p) => ({ name: p.name, model: p.model, open: Date.now() < p.openUntil })),
+      chain: this.providers.map((p) => ({ name: p.name, model: p.model, open: Date.now() < p.openUntil, backgroundOpen: Date.now() < p.background.openUntil })),
       ...this.stats,
     };
   }
 
-  async complete({ system, user, maxTokens = 120, temperature = 0.4, timeoutMs }) {
-    if (!this.available) { this.stats.skipped++; throw new Error('llm unavailable'); }
+  async complete({ system, user, maxTokens = 120, temperature = 0.4, timeoutMs, lane = 'interactive' }) {
+    if (!this.availableFor(lane)) { this.stats.skipped++; throw new Error('llm unavailable'); }
     if (this.inFlight >= this.maxInFlight) { this.stats.skipped++; throw new Error('llm busy'); }
     this.inFlight++;
     this.stats.calls++;
     // one time budget for the whole call, fallbacks included: the feed never waits longer
-    const signal = AbortSignal.timeout(timeoutMs || this.cfg.timeoutMs);
+    const budget = timeoutMs || this.cfg.timeoutMs;
+    const overall = AbortSignal.timeout(budget);
     let lastErr = new Error('llm unavailable');
     try {
       let tried = 0;
-      for (const p of this.providers) {
-        if (Date.now() < p.openUntil || signal.aborted) continue;
+      for (const [i, p] of this.providers.entries()) {
+        const br = this.breaker(p, lane);
+        if (Date.now() < br.openUntil || overall.aborted) continue;
+        // a provider that hangs (Gemini sometimes takes 15 s) must leave time for the next one
+        const hasBackup = this.providers.slice(i + 1).some((q) => Date.now() >= this.breaker(q, lane).openUntil);
+        const signal = hasBackup ? AbortSignal.any([overall, AbortSignal.timeout(budget * 0.6)]) : overall;
         if (tried++) this.stats.failovers++;
         try {
           const text = p.name === 'gemini'
             ? await this.gemini(p, system, user, maxTokens, temperature, signal)
             : await this.openaiCompatible(p, system, user, maxTokens, temperature, signal);
           if (!text.trim()) throw new Error(`${p.name} returned an empty answer`);
-          p.failures = 0;
+          br.failures = 0;
           this.stats.ok++;
           return text.trim();
         } catch (e) {
+          // the provider refused the content itself: it is healthy, and the caller needs to know why
+          if (e.blocked) { br.failures = 0; throw e; }
           lastErr = e;
           this.stats.lastError = `${p.name}: ${e.name === 'TimeoutError' ? 'timeout' : e.message}`.slice(0, 160);
-          if (++p.failures >= 3) {
-            p.openUntil = Date.now() + 30_000;
-            p.failures = 0;
-            this.log.warn?.(`LLM ${p.name} circuit open for 30s: ${e.message}`);
+          // over quota: background work steps aside at once and leaves what is left to the fans
+          const overQuota = lane === 'background' && e.status === 429;
+          if (++br.failures >= 3 || overQuota) {
+            br.openUntil = Date.now() + (overQuota ? 60_000 : 30_000);
+            br.failures = 0;
+            this.log.warn?.(`LLM ${p.name} (${lane}) circuit open for ${overQuota ? 60 : 30}s: ${e.message}`);
           }
         }
       }
@@ -113,7 +130,7 @@ export class LLM {
         ],
       }),
     });
-    if (!res.ok) throw new Error(`${p.name} HTTP ${res.status}`);
+    if (!res.ok) throw Object.assign(new Error(`${p.name} HTTP ${res.status}`), { status: res.status });
     const data = await res.json();
     return data.choices?.[0]?.message?.content || '';
   }
@@ -131,8 +148,12 @@ export class LLM {
         generationConfig: { maxOutputTokens: maxTokens, temperature, thinkingConfig: { thinkingLevel: 'minimal' } },
       }),
     });
-    if (!res.ok) throw new Error(`gemini HTTP ${res.status}`);
+    if (!res.ok) throw Object.assign(new Error(`gemini HTTP ${res.status}`), { status: res.status });
     const data = await res.json();
-    return data.candidates?.[0]?.content?.parts?.map((x) => x.text).join('') || '';
+    const cand = data.candidates?.[0];
+    if (data.promptFeedback?.blockReason || ['SAFETY', 'PROHIBITED_CONTENT', 'BLOCKLIST'].includes(cand?.finishReason)) {
+      throw Object.assign(new Error('gemini refused the content (safety)'), { blocked: true });
+    }
+    return cand?.content?.parts?.map((x) => x.text || '').join('') || '';
   }
 }

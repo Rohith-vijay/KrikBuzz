@@ -44,9 +44,9 @@ const SYSTEM = `Write a two-sentence cricket innings summary from the JSON. Use 
 export async function generateSummary(llm, inn, card) {
   const facts = inningsFacts(inn, card);
   const base = templateSummary(facts);
-  if (!llm?.available) return { ...base, source: 'template', facts };
+  if (!(llm?.availableFor ? llm.availableFor('background') : llm?.available)) return { ...base, source: 'template', facts };
   try {
-    const raw = await llm.complete({ system: SYSTEM, user: JSON.stringify(facts), maxTokens: 120, temperature: 0.5, timeoutMs: 6000 });
+    const raw = await llm.complete({ system: SYSTEM, user: JSON.stringify(facts), maxTokens: 120, temperature: 0.5, timeoutMs: 6000, lane: 'background' });
     const text = oneLine(raw, 360);
     if (text && checkGrounded(text, facts).ok) return { summary: text, highlights: base.highlights, source: 'llm', facts };
   } catch { /* fall through */ }

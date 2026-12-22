@@ -47,7 +47,8 @@ export function buildFacts(card, meta, prevResult = null) {
       fall_of_wickets: i.fallOfWickets.map((f) => ({ wicket: f.wicket, score: f.runs, overs: f.overs, player: f.player })),
       at_crease: i.complete ? [] : [i.striker, i.nonStriker].filter(Boolean),
       current_bowler: i.complete ? null : i.bowler,
-      current_partnership: i.complete ? null : i.partnership,
+      current_partnership: i.complete ? null : { runs: i.partnership.runs, balls: i.partnership.balls },
+      runs_per_over: i.overRuns,
       complete: !!i.complete,
     })),
     target: card.target,
@@ -78,6 +79,15 @@ function findPlayer(q, card) {
 
 const NOT_NAMES = new Set(['who', 'what', 'how', 'is', 'are', 'the', 'team', 'they', 'he', 'she', 'it', 'anyone', 'anybody', 'somebody',
   'someone', 'everyone', 'nobody', 'their', 'his', 'her', 'this', 'that', 'there', 'which', 'batter', 'batsman', 'bowler', 'striker']);
+// Title Case or generic cricket words are not people: "Who is the Top Scorer?", "has any bowler taken..."
+const VOCAB = new Set(`a an and any all at been by did do does each ever every first for from had has have in many me most much my no not of off on one or our
+  other per so some than then to was were will with you your when where why whom whose top leading highest lowest best worst least fewest more last latest current
+  currently next previous second third final live now today total runs run scorer scorers score scored scoring rate required needed target chase wicket wickets
+  batters batsmen bowlers bowling batting bat ball balls over overs four fours six sixes boundary boundaries dot dots extras extra wide wides ball byes bye leg
+  no-ball partnership partnerships innings inning match game games side sides teams player players opener openers opening captain keeper fielder strike striker strikers
+  non economy average maximum minimum most-expensive expensive fall man won win winning lost lose losing out got get take taken took make made hit bowl bowled
+  duck ducks fifty fifties century centuries hundred half summary result status update tell give show please hi hello ok hey batting-order middle order tail tailender
+  krikbuzz ai rr crr rrr nrr sr`.split(/\s+/));
 
 /**
  * A person the fan named who is not in this match ("What did Virat Kohli score?").
@@ -99,9 +109,9 @@ export function unknownPlayer(question, card, meta) {
   const m = question.toLowerCase().match(/\b(?:did|has|have|is|was)\s+([a-z']+(?:\s+[a-z']+)?)\s+(?:score|scored|make|made|take|taken|took|hit|bowl|bowled|get|got)\b/);
   if (m) candidates.push(m[1]);
   for (const c of candidates) {
-    const words = c.toLowerCase().replace(/'s\b/g, '').split(/\s+/).filter((w) => !NOT_NAMES.has(w));
+    const person = c.replace(/'s\b/g, '').split(/\s+/).filter((w) => !NOT_NAMES.has(w.toLowerCase()) && !VOCAB.has(w.toLowerCase()));
     // "Rahul Dravid" is a stranger even though one of our players is called Rahul
-    if (words.length && words.some((w) => !known.has(w))) return c;
+    if (person.some((w) => !known.has(w.toLowerCase()))) return person.join(' ');
   }
   return null;
 }
@@ -119,6 +129,66 @@ function leaders(list, key) {
 }
 const names = (arr) => arr.map((x) => `${x.name} (${x.team})`).join(' and ');
 
+const total = (inn, from, to) => {
+  let sum = 0;
+  for (let o = from; o <= to; o++) sum += inn.overRuns[o] || 0;
+  return sum;
+};
+const wicketsIn = (inn, from, to) => inn.fallOfWickets.filter((f) => {
+  const [o, b] = f.overs.split('.').map(Number);
+  const over = b === 0 ? o : o + 1; // "3.0" fell on the last ball of over 3
+  return over >= from && over <= to;
+}).length;
+const wkts = (n) => (n ? plural(n, 'wicket') : 'no wickets');
+
+/** Questions about one over or a span of overs. undefined = not that kind of question. */
+function overAnswer(q, inn, player) {
+  const done = Math.floor(inn.legalBalls / 6);
+  const of = `${inn.battingTeam}${inn.battingTeam.endsWith('s') ? "'" : "'s"} innings`;
+  const nth = q.match(/\bover (?:number |no )?(\d+)\b/) || q.match(/\b(\d+)(?:st|nd|rd|th) over\b/);
+  const after = q.match(/\b(?:after|in the first|first) (\d+) overs?\b/);
+  const lastN = q.match(/\b(?:last|previous|past) (\d+) overs\b/);
+  const last = /\b(last|previous) over\b/.test(q);
+  const now = /\b(this|current) over\b/.test(q);
+  const which = /\bover\b/.test(q) && /(expensive|biggest|best|costliest|highest|most runs)/.test(q);
+  const cheap = /\bover\b/.test(q) && /\b(cheapest|economical|tightest|fewest|lowest|least)\b/.test(q);
+  if (!(nth || after || lastN || last || now || which || cheap)) return undefined;
+  // "who bowled over 3", "what did Rao make in over 3": the scorecard has no per-over split by player
+  if (player || (/\bwho\b/.test(q) && !which && !cheap)) return null;
+
+  if (nth) {
+    const n = Number(nth[1]);
+    if (!(n in inn.overRuns)) return { intent: 'over', answer: `Over ${n} has not been bowled in ${of}.` };
+    const partial = n > done;
+    return { intent: 'over', answer: `Over ${n} of ${of}${partial ? ' so far' : ''}: ${plural(inn.overRuns[n], 'run')}, ${wkts(wicketsIn(inn, n, n))}.` };
+  }
+  if (after) {
+    const n = Number(after[1]);
+    if (n < 1 || n > done) return { intent: 'after_overs', answer: `${inn.battingTeam} have completed ${plural(done, 'over')}, not ${n}.` };
+    return { intent: 'after_overs', answer: `After ${plural(n, 'over')} ${inn.battingTeam} were ${total(inn, 1, n)}/${wicketsIn(inn, 1, n)}.` };
+  }
+  if (lastN) {
+    const n = Number(lastN[1]);
+    if (n < 1 || n > done) return { intent: 'last_overs', answer: `${inn.battingTeam} have only completed ${plural(done, 'over')}.` };
+    return { intent: 'last_overs', answer: `The last ${n} completed overs of ${of}: ${plural(total(inn, done - n + 1, done), 'run')}, ${wkts(wicketsIn(inn, done - n + 1, done))}.` };
+  }
+  if (last || !done) {
+    if (!now && !done) return { intent: 'last_over', answer: `No over has been completed yet in ${of}.` };
+    if (last) return { intent: 'last_over', answer: `The last completed over (over ${done} of ${of}): ${plural(inn.overRuns[done], 'run')}, ${wkts(wicketsIn(inn, done, done))}.` };
+  }
+  if (now) {
+    const n = Math.max(...Object.keys(inn.overRuns).map(Number));
+    return { intent: 'this_over', answer: `Over ${n} of ${of}${n > done ? ' so far' : ', just completed'}: ${plural(inn.overRuns[n], 'run')}, ${wkts(wicketsIn(inn, n, n))}.` };
+  }
+  const overs = Object.entries(inn.overRuns).filter(([o]) => Number(o) <= done);
+  const pickRuns = (cheap ? Math.min : Math.max)(...overs.map(([, r]) => r));
+  const at = overs.filter(([, r]) => r === pickRuns).map(([o]) => o);
+  return {
+    intent: cheap ? 'cheapest_over' : 'biggest_over',
+    answer: `The ${cheap ? 'cheapest' : 'most expensive'} completed over${at.length > 1 ? 's' : ''} of ${of}: over ${at.join(' and ')}, ${plural(pickRuns, 'run')}${at.length > 1 ? ' each' : ''}.`,
+  };
+}
+
 /** Deterministic answers for the common questions. Returns null when no rule matches. */
 export function ruleAnswer(question, card, prevResult) {
   const q = ` ${question.toLowerCase().replace(/[?!.,]/g, ' ')} `;
@@ -127,7 +197,61 @@ export function ruleAnswer(question, card, prevResult) {
 
   const player = findPlayer(q, card);
 
-  if (/top scorer|top-scorer|highest scor|most runs|leading run|top bat|best bat/.test(q)) {
+  // "... in the first innings" narrows the question to that innings
+  const which = /\b(first|1st) innings\b|\binnings (1|one)\b/.test(q) ? 1 : /\b(second|2nd) innings\b|\binnings (2|two)\b/.test(q) ? 2 : 0;
+  if (which && !card.innings[which - 1]) return { intent: 'innings', answer: 'The second innings has not started yet.' };
+  const whole = card;
+  if (which) card = { ...card, innings: [card.innings[which - 1]] };
+
+  // roles we don't record: don't answer a question about "the opener" with the team's total
+  if (!player && /\b(openers?|captain|keeper|fielder)\b/.test(q)) return null;
+
+  const over = overAnswer(q, which ? card.innings[0] : cur, player);
+  if (over !== undefined) return over;
+
+  if (/who('s| is|s) (winning|ahead)|kaun jeet/.test(q)) {
+    if (whole.result) return { intent: 'winning', answer: `${whole.result}.` };
+    if (whole.innings.length < 2) return { intent: 'winning', answer: `It is too early to say: ${cur.battingTeam} are ${cur.runs}/${cur.wickets} (${cur.overs} ov) in the first innings.` };
+    return { intent: 'winning', answer: `It is still open: ${cur.battingTeam} need ${whole.runsNeeded} from ${plural(whole.ballsLeft, 'ball')}, scoring at ${cur.runRate} with ${whole.requiredRunRate} required.` };
+  }
+  if (!player && /fift(y|ies)|half.?centur|centur|hundred|\b(50|100)\b/.test(q)) {
+    const mark = /half.?centur|fift|\b50\b/.test(q) ? 50 : 100;
+    const hit = allBatting(card).filter((b) => b.runs >= mark);
+    return { intent: 'milestone', answer: hit.length ? `Yes: ${hit.map((b) => `${b.name} (${b.team}) ${b.runs}${b.out ? '' : '*'}`).join(', ')}.` : `No, nobody has reached ${mark} in this game.` };
+  }
+  if (!player && /\bducks?\b/.test(q)) {
+    const d = allBatting(card).filter((b) => b.out && b.runs === 0);
+    return { intent: 'ducks', answer: d.length ? `Out for a duck: ${names(d)}.` : 'Nobody has been out for a duck in this game.' };
+  }
+  if (!player && /\b(fewest|least|lowest) runs|\blowest scor/.test(q)) {
+    const all = allBatting(card);
+    const min = Math.min(...all.map((b) => b.runs));
+    return { intent: 'fewest_runs', answer: `Fewest runs among those who have batted: ${names(all.filter((b) => b.runs === min))}, ${min}.` };
+  }
+  if (!player && /strike.?rate/.test(q) && /best|highest|top|who/.test(q)) {
+    const top = leaders(allBatting(card).filter((b) => b.balls >= 5), 'strikeRate');
+    return { intent: 'strike_rate', answer: top.length ? `Best strike rate (at least 5 balls faced): ${names(top)}, ${top[0].strikeRate}.` : 'Nobody has faced 5 balls and scored yet in this game.' };
+  }
+  if (!player && /econom/.test(q)) {
+    const all = allBowling(card).filter((b) => b.legalBalls >= 6);
+    if (!all.length) return { intent: 'economy', answer: 'No bowler has completed an over yet in this game.' };
+    const min = Math.min(...all.map((b) => b.economy));
+    return { intent: 'economy', answer: `Best economy (at least 1 over): ${names(all.filter((b) => b.economy === min))}, ${min} an over.` };
+  }
+  if (!player && /most boundaries/.test(q)) {
+    const top = leaders(allBatting(card).map((b) => ({ ...b, boundaries: b.fours + b.sixes })), 'boundaries');
+    return { intent: 'most_boundaries', answer: top.length ? `${names(top)}: ${top[0].boundaries === 1 ? '1 boundary' : `${top[0].boundaries} boundaries`}.` : 'No boundaries have been hit yet in this game.' };
+  }
+  if (!player && /dot.?balls?|\bdots\b/.test(q)) {
+    return { intent: 'dots', answer: `${card.innings.map((i) => `${i.bowlingTeam} have bowled ${plural(i.bowling.reduce((s, b) => s + b.dots, 0), 'dot ball')}`).join('; ')}.` };
+  }
+  if (/(highest|biggest|best|largest|longest) (partnership|stand)/.test(q)) {
+    const all = card.innings.flatMap((i) => [...i.fallOfWickets.map((f) => f.partnership), i.partnership].filter((p) => p?.batters).map((p) => ({ ...p, team: i.battingTeam })));
+    const p = all.sort((a, b) => b.runs - a.runs)[0];
+    return { intent: 'best_partnership', answer: `The biggest partnership is ${p.runs} off ${plural(p.balls, 'ball')} between ${p.batters.join(' and ')} (${p.team}).` };
+  }
+
+  if (/top scorer|top-scorer|highest scor|most runs|leading run|top bat|best bat|sabse (zyada|jyada) run/.test(q)) {
     const top = leaders(allBatting(card), 'runs');
     if (!top.length) return { intent: 'top_scorer', answer: 'Nobody has scored a run off the bat yet in this game.' };
     const b = top[0];
@@ -138,7 +262,7 @@ export function ruleAnswer(question, card, prevResult) {
         : `${names(top)} are joint top scorers with ${b.runs} runs each.`,
     };
   }
-  if (/most wickets|best bowl|top wicket|leading wicket|highest wicket|wicket.?taker/.test(q)) {
+  if (/most wickets|best bowl|top wicket|leading wicket|highest wicket|wicket.?taker|any (one|body|bowler).*wicket|anyone.*wicket|sabse (zyada|jyada) wicket/.test(q)) {
     const top = leaders(allBowling(card), 'wickets');
     if (!top.length) return { intent: 'top_bowler', answer: 'No bowler has taken a wicket yet in this game.' };
     const b = top[0];
@@ -187,6 +311,7 @@ export function ruleAnswer(question, card, prevResult) {
   }
   if (/partnership/.test(q)) {
     if (cur.complete) return { intent: 'partnership', answer: 'There is no partnership in progress right now.' };
+    if (!cur.striker || !cur.nonStriker) return { intent: 'partnership', answer: 'A wicket has just fallen, so the next partnership has not started yet.' };
     return { intent: 'partnership', answer: `${cur.striker} and ${cur.nonStriker} have added ${cur.partnership.runs} off ${plural(cur.partnership.balls, 'ball')}.` };
   }
   if (/last wicket|fall of wicket|who got out|latest wicket|recent wicket|dismiss/.test(q)) {
@@ -195,8 +320,12 @@ export function ruleAnswer(question, card, prevResult) {
     const f = fow[fow.length - 1];
     return { intent: 'last_wicket', answer: `The last wicket was ${f.player} (${f.team}), out with the score on ${f.runs}/${f.wicket} in ${f.overs} overs.` };
   }
-  if (/who.{0,6}(batting|on strike|at the crease)|at the crease|on strike|striker|batsmen|batters/.test(q)) {
+  if (/who.{0,6}(batting|on strike|at the crease)|at the crease|on strike|\bstriker\b|batsmen|batters/.test(q)) {
     if (cur.complete) return { intent: 'at_crease', answer: 'The innings is over, nobody is batting right now.' };
+    if (!cur.striker || !cur.nonStriker) {
+      const left = cur.batting.find((b) => b.name === (cur.striker || cur.nonStriker));
+      return { intent: 'at_crease', answer: `${left.name} (${left.runs} off ${left.balls}) is at the crease; a new batter is coming in.` };
+    }
     const s = cur.batting.find((b) => b.name === cur.striker);
     const ns = cur.batting.find((b) => b.name === cur.nonStriker);
     return { intent: 'at_crease', answer: `${cur.striker} is on strike (${s?.runs ?? 0} off ${s?.balls ?? 0}) with ${cur.nonStriker} (${ns?.runs ?? 0} off ${ns?.balls ?? 0}).` };
@@ -232,14 +361,17 @@ export function ruleAnswer(question, card, prevResult) {
   if (/run rate|runrate|\brr\b|scoring rate/.test(q)) {
     return { intent: 'run_rate', answer: `${cur.battingTeam} are scoring at ${cur.runRate} an over (${cur.runs} in ${cur.overs} overs).` };
   }
-  if (/overs? (left|remaining)|balls? (left|remaining)/.test(q)) {
+  if (/\b(overs?|balls?) (are |is )?(still )?(left|remaining|remain)\b/.test(q)) {
     const left = card.oversPerInnings * 6 - cur.legalBalls;
     return { intent: 'balls_left', answer: `${plural(left, 'ball')} left in this innings.` };
   }
-  if (/score|how much|how many runs|how many wickets|what'?s happening|status|update|situation/.test(q)) {
+  // "fastest", "longest"... ask for something this rule can't give: better no answer than the team score
+  if (/\b(fastest|slowest|quickest|longest|shortest|first|youngest|oldest|powerplay)\b/.test(q.replace(/\b(first|1st) innings\b/, ''))) return null;
+  if (/score|kitn[aei]|how much|how many runs|how many wickets|what'?s happening|status|update|situation/.test(q)) {
     const parts = card.innings.map((i) => `${i.battingTeam} ${i.runs}/${i.wickets} (${i.overs} ov)`);
     let tail = '';
-    if (card.result) tail = ` ${card.result}.`;
+    if (which) tail = '';
+    else if (card.result) tail = ` ${card.result}.`;
     else if (card.innings.length === 2) tail = ` Need ${card.runsNeeded} from ${plural(card.ballsLeft, 'ball')}.`;
     return { intent: 'score', answer: `${parts.join(', ')}.${tail}` };
   }
@@ -278,6 +410,8 @@ export async function askMatch({ question, card, meta, prevResult, llm }) {
     });
     const answer = oneLine(raw, 400);
     if (!answer || answer.includes("doesn't tell me that")) return { answer: REFUSAL, source: 'llm', grounded: true };
+    // the same rule for people as for numbers: nobody outside the two squads
+    if (unknownPlayer(`Answer: ${answer}`, card, meta)) return { answer: REFUSAL, source: 'llm-rejected', grounded: false };
     const check = checkGrounded(answer, facts, [q]);
     if (!check.ok) return { answer: REFUSAL, source: 'llm-rejected', grounded: false, unsupported: check.unsupported };
     return { answer, source: 'llm', grounded: true };

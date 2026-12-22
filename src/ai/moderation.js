@@ -14,13 +14,16 @@ const BLOCKLIST = [
   'retard', 'faggot', 'nigger', 'nigga', 'rape', 'kill yourself', 'kys',
   // Hinglish
   'chutiya', 'chutia', 'chootiya', 'chotiya', 'madarchod', 'mc', 'bhenchod', 'behenchod', 'bc', 'bsdk', 'bhosdike', 'bhosdi',
-  'gandu', 'randi', 'harami', 'lauda', 'lavda', 'lodu', 'chod', 'kutta', 'kutte', 'kamina', 'saala kutta',
+  'chu tiya', 'jaan se maar', 'fck', 'ass hole', 'gandu', 'randi', 'harami', 'lauda', 'lavda', 'lodu', 'chod', 'kutta', 'kutte', 'kamina', 'saala kutta',
 ];
 
-// unambiguous words that are also caught inside other words or with spaces ("f u c k")
+// the same words in Devanagari; matched on the original text
+const DEVANAGARI = /चुतिया|चूतिया|मादरचोद|भेनचोद|बहनचोद|भोसड़ी|भोसडी|गांडू|रंडी|हरामी|हरामज़ादे|हरामजादे/u;
+
+// unambiguous words that are also caught inside other words or spelled out ("f u c k")
 const SUBSTRING_OK = new Set(['fuck', 'motherfucker', 'chutiya', 'chutia', 'chootiya', 'chotiya', 'madarchod', 'bhenchod', 'behenchod', 'bhosdike', 'nigger', 'faggot', 'asshole']);
 
-const LEET ={ '0': 'o', '1': 'i', '3': 'e', '4': 'a', '5': 's', '7': 't', '@': 'a', '$': 's', '!': 'i', '+': 't' };
+const LEET = { '0': 'o', '1': 'i', '3': 'e', '4': 'a', '5': 's', '7': 't', '@': 'a', '$': 's', '!': 'i', '+': 't' };
 
 export function normalise(text) {
   return String(text)
@@ -33,10 +36,14 @@ export function normalise(text) {
 }
 
 export function localCheck(text) {
+  if (DEVANAGARI.test(String(text).normalize('NFC'))) return { allowed: false, reason: 'abusive language', source: 'filter' };
   const n = normalise(text);
-  const squashed = n.replace(/\s/g, '');
   const dedup = (s) => s.replace(/(.)\1+/g, '$1');
-  const words = new Set(n.split(' ').map(dedup));
+  // Only runs of one- and two-letter pieces are joined ("b h e n c h o d", "fu ck"). Joining whole
+  // words blocked innocent messages: "this pitcH HAS HOLEs", "CHOTI YAar".
+  const spelledOut = (n.match(/\b[a-z]{1,2}(?: [a-z]{1,2})+\b/g) || []).map((s) => s.replace(/ /g, ''));
+  const tokens = [...n.split(' '), ...spelledOut].map(dedup);
+  const words = new Set(tokens);
   for (const bad of BLOCKLIST) {
     if (bad.includes(' ')) {
       if (n.includes(bad)) return { allowed: false, reason: 'abusive language', source: 'filter' };
@@ -45,7 +52,7 @@ export function localCheck(text) {
       if (words.has(dedup(bad)) || words.has(`${dedup(bad)}s`)) {
         return { allowed: false, reason: 'abusive language', source: 'filter' };
       }
-    } else if (words.has(dedup(bad)) || dedup(squashed).includes(dedup(bad))) {
+    } else if (tokens.some((t) => t.includes(dedup(bad)))) {
       return { allowed: false, reason: 'abusive language', source: 'filter' };
     }
   }
@@ -60,13 +67,16 @@ Reply with exactly one word: ALLOW or BLOCK.`;
 export async function moderate(llm, text) {
   const local = localCheck(text);
   if (!local.allowed) return local;
-  if (/(https?:\/\/|www\.)\S+/i.test(text)) return { allowed: false, reason: 'links are not allowed', source: 'filter' };
+  if (/(https?:\/\/|www\.)\S+|\b(bit\.ly|t\.me|tinyurl\.com|wa\.me|goo\.gl)\/\S+/i.test(text)) return { allowed: false, reason: 'links are not allowed', source: 'filter' };
   if (!llm?.available) return local;
   try {
-    const out = await llm.complete({ system: SYSTEM, user: text, maxTokens: 3, temperature: 0, timeoutMs: 1500 });
+    // not maxTokens: 3. Gemini then stops before any text, which looked like an outage and let everything through
+    const out = await llm.complete({ system: SYSTEM, user: text, maxTokens: 20, temperature: 0, timeoutMs: 3500 });
     if (/BLOCK/i.test(out)) return { allowed: false, reason: 'message violates chat guidelines', source: 'ai' };
     return { allowed: true, source: 'ai' };
-  } catch {
+  } catch (e) {
+    // the provider's own safety filter would not even read it
+    if (e?.blocked) return { allowed: false, reason: 'message violates chat guidelines', source: 'ai' };
     return local;
   }
 }
