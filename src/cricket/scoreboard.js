@@ -18,6 +18,16 @@ export const runRate = (runs, legalBalls) =>
 const BOWLER_CHARGED = new Set(['wide', 'noball']);
 const NOT_BOWLER_WICKET = new Set(['run out']);
 
+/**
+ * Runs the batters physically ran on a delivery: an odd number changes the strike.
+ * Boundaries are not run, and a plain wide is a penalty, not a run between the wickets.
+ */
+export function runsRan(b) {
+  if (b.extraType === 'wide') return b.extras === 5 ? 0 : b.extras - 1;
+  if (b.extraType === 'bye' || b.extraType === 'legbye') return b.extras;
+  return b.batRuns === 4 || b.batRuns === 6 ? 0 : b.batRuns;
+}
+
 export function emptyInnings(innings, battingTeam, bowlingTeam) {
   return {
     innings,
@@ -84,6 +94,7 @@ export function applyBall(inn, b) {
 
   inn.partnership.runs += runs;
   if (b.isLegal) inn.partnership.balls += 1;
+  inn.partnership.batters = [b.batter, b.nonStriker];
 
   if (b.isWicket) {
     inn.wickets += 1;
@@ -100,6 +111,7 @@ export function applyBall(inn, b) {
       overs: oversString(inn.legalBalls),
       player: outName,
       seq: b.seq,
+      partnership: inn.partnership,
     });
     inn.partnership = { runs: 0, balls: 0 };
   }
@@ -110,8 +122,12 @@ export function applyBall(inn, b) {
 
   inn.overs = oversString(inn.legalBalls);
   inn.runRate = runRate(inn.runs, inn.legalBalls);
-  inn.striker = b.batter;
-  inn.nonStriker = b.nonStriker;
+  // who is at the crease for the NEXT ball; null = that end is waiting for a new batter
+  let ends = [b.batter, b.nonStriker];
+  if (runsRan(b) % 2 === 1) ends.reverse();
+  if (b.isWicket) ends = ends.map((n) => (n === (b.playerOut || b.batter) ? null : n));
+  if (b.isLegal && inn.legalBalls % 6 === 0) ends.reverse();
+  [inn.striker, inn.nonStriker] = ends;
   inn.bowler = b.bowler;
   inn.lastSeq = b.seq;
   return inn;

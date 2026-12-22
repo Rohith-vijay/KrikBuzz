@@ -7,6 +7,8 @@
  * Teams and players are fictional.
  */
 
+import { runsRan } from './scoreboard.js';
+
 export const TEAMS = {
   'Deccan Dynamos': [
     'Arjun Rao', 'Kabir Menon', 'Ishaan Verma', 'Rohan Pillai', 'Vikram Shetty', 'Aditya Nair',
@@ -51,6 +53,7 @@ export function startInnings(game, innings, overs, teams = TEAM_NAMES, target = 
     legalBalls: 0,
     wickets: 0,
     runs: 0,
+    freeHit: false, // the ball after a no-ball: only a run out can dismiss the batter
     target,
     firstInningsRuns: innings === 2 && target ? target - 1 : null,
   };
@@ -88,6 +91,8 @@ export function nextDelivery(state, rng = Math.random) {
   for (const cand of OUTCOMES) {
     if ((r -= cand[0]) <= 0) { o = cand; break; }
   }
+  // on a free hit, bowled / caught / lbw don't count: it is just a dot ball
+  if (state.freeHit && o[1] === 'wicket' && o[5] !== 'run out') o = OUTCOMES[0];
   const [, kind, batRuns, extras, extraType, wicketKind] = o;
   const isLegal = extraType !== 'wide' && extraType !== 'noball';
   const overNo = Math.floor(state.legalBalls / 6) + 1;
@@ -128,11 +133,11 @@ export function advance(state, d) {
   s.runs += d.batRuns + d.extras;
   if (d.isLegal) s.legalBalls += 1;
 
+  // a no-ball earns a free hit, and a wide doesn't use it up
+  s.freeHit = d.extraType === 'noball' || (!!state.freeHit && !d.isLegal);
+
   // runs actually run between the wickets decide strike
-  const ran = d.extraType === 'wide' || d.extraType === 'bye' || d.extraType === 'legbye'
-    ? (d.extraType === 'wide' ? (d.extras === 5 ? 0 : d.extras - 1) : d.extras)
-    : (d.batRuns === 4 || d.batRuns === 6 ? 0 : d.batRuns);
-  if (ran % 2 === 1) [s.striker, s.nonStriker] = [s.nonStriker, s.striker];
+  if (runsRan(d) % 2 === 1) [s.striker, s.nonStriker] = [s.nonStriker, s.striker];
 
   if (d.isWicket) {
     s.wickets += 1;

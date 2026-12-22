@@ -54,7 +54,7 @@ test('wickets: run-outs are not credited to the bowler; fall of wickets recorded
   assert.equal(inn.wickets, 2);
   assert.equal(inn.bowling[0].wickets, 1);
   assert.equal(inn.fallOfWickets.length, 2);
-  assert.deepEqual(inn.fallOfWickets[0], { wicket: 1, runs: 2, overs: '0.2', player: 'P1', seq: 2 });
+  assert.deepEqual(inn.fallOfWickets[0], { wicket: 1, runs: 2, overs: '0.2', player: 'P1', seq: 2, partnership: { runs: 2, balls: 2, batters: ['P1', 'P2'] } });
   assert.equal(inn.batting.find((b) => b.name === 'P1').howOut, 'bowled b B1');
 });
 
