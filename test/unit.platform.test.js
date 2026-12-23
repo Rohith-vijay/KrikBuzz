@@ -1,6 +1,6 @@
 // Unit tests for the platform pieces: LLM failover and circuit breakers, the
 // "player not in this match" guard, chase-pace answers and fingerprinted assets.
-import { test, afterEach } from 'node:test';
+import { test, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -14,6 +14,10 @@ import { advance, nextDelivery, startInnings, mulberry32 } from '../src/cricket/
 const META = { title: 'Test', teamA: 'Deccan Dynamos', teamB: 'Northern Strikers', overs: 2 };
 const silent = { warn() {}, info() {} };
 const realFetch = globalThis.fetch;
+// AbortSignal.timeout does not keep Node alive, and the fetches here are fake: without a real
+// timer Node 22 ends the file early and reports the remaining tests as cancelled.
+const keepAlive = setInterval(() => {}, 1000);
+after(() => clearInterval(keepAlive));
 afterEach(() => { globalThis.fetch = realFetch; });
 
 /** Routes fetch by host: each provider gets a handler returning {status, json} or throwing. */

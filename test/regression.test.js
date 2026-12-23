@@ -97,8 +97,8 @@ test('ask: an LLM answer that names someone outside the match is refused', async
 
 // ------------------------------------------------------------- moderation + LLM
 test('moderation: words are not joined into abuse; Hindi script and spelled-out abuse are caught', () => {
-  for (const t of ['This pitch has holes', 'choti yaar kya shot', 'he is on a roll']) assert.equal(localCheck(t).allowed, true, t);
-  for (const t of ['तू चुतिया है', 'f u c k off', 'fu ck you', 'f*ck this', 'what an ass hole']) assert.equal(localCheck(t).allowed, false, t);
+  for (const t of ['This pitch has holes', 'choti yaar kya shot', 'he is on a roll', '50* not out', 'best* innings', 'f#1 fan', 'that was a c#4 moment']) assert.equal(localCheck(t).allowed, true, t);
+  for (const t of ['तू चुतिया है', 'f u c k off', 'fu ck you', 'f*ck this', 'you f*cking idiot', 'what a b**ch', 'f**k off', 'what an ass hole']) assert.equal(localCheck(t).allowed, false, t);
 });
 
 const realFetch = globalThis.fetch;
