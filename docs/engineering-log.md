@@ -31,12 +31,17 @@ Audit of 22 Dec 2026. The 75 tests that existed were all green. These bugs were 
 - The Wicket alerts button looked dead while the browser registered with its push service (over 25 s in a fresh Chrome profile), voice Ask stopped silently when speech was not recognised, and failed push sends were not logged. All three now say what is happening.
 - The brief asks for an AI line on every ball, but a ball the AI missed kept its template line for good. It is now retried along with later balls.
 - Signed-out fans behind one IP (mobile networks, campus Wi-Fi) shared one fan's limit of 20 questions a minute. The limit per IP is now 120; signed-in fans still get 20 each.
+- **Two servers starting together on a new disk crashed** in 12 of 18 tries: "database is locked" while switching to WAL, or both creating the admin account. They could also generate different push keys. Only found by running the Docker setup for real; now 0 of 18.
+- After a crash, nginx kept trying the dead instance until it timed out. It now gives up after 2 s and its workers share which instance is down.
+- Opened with no connection, the app showed the saved score as if it were live, because the service worker answered API calls from its cache. The page now uses only its own saved copy, labelled with its time, and saves again when the app is closed. An offline page could also have run a script from an older deploy.
+- The alerts button was hidden on iPhone with no reason given, and stayed "on" after the server lost the subscription. It now explains "Add to Home Screen", and a kept subscription is registered again on each visit.
 - Anyone could register any URL for push, and the server would call it on every wicket. Only real push services are accepted now.
 - The default Groq model had been retired, so every Groq call returned 404. Fake-provider tests could not see that; the first call with a real key did. The default is now `qwen/qwen3.8-27b`, and a 401, 403 or 404 pauses that provider for 10 minutes instead of being retried on every call.
 
 ## Known limits
 
 - **AI on free plans.** With real Groq and Gemini keys, a 45 s run on 22 Dec gave 13 of 18 balls an AI line and all 3 moderation checks a correct AI verdict in about 0.5 s. Missed balls now get their AI line with a later call. A run on 23 Dec gave 18 of 18, but Gemini was healthy then, so catching up has only been seen in the test, not against a real slow spell. Failover was checked with a bad key on each side. Groq's free plan allows 100 requests a day; after that, moderation and Ask go to Gemini, then to the word list and the rule-based answers. With the laptop busy running the test suite, 2 of 9 moderation checks missed the 3.5 s limit and used the word list, which let a threat through.
-- **Redis mode** is tested with two real app instances and the real `ioredis` client, against a small in-test Redis server. It has not been run against a real Redis, and the Docker files have not been built.
+- **Two-instance mode** was run with Docker, a real Redis 7 and nginx on one laptop: 50 fans gap-free, and after killing the leader the match resumed in about 9 s. It has not run on a cloud host.
+- **iPhone** behaviour is tested by imitating Safari in Chrome, not on a real iPhone.
 - **Wicket push** was checked end to end once: server, Google's push service, Chrome's service worker, on localhost. **Voice** is tested with a stand-in for Chrome's online recogniser; it has not been tried with a real voice.
 - **SQLite** means one machine. See "What breaks first at 100,000 fans" in the README.

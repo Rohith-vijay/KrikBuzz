@@ -4,6 +4,19 @@ import crypto from 'node:crypto';
 
 const int = (v, d) => (v === undefined || v === '' ? d : Number.parseInt(v, 10));
 
+/** Read a generated secret, creating it on first start. Safe when two instances share the disk and start together. */
+export function persisted(file, create) {
+  if (!fs.existsSync(file)) {
+    const tmp = `${file}.${crypto.randomBytes(6).toString('hex')}`;
+    fs.writeFileSync(tmp, create(), { mode: 0o600 });
+    // a hard link appears complete or not at all, and fails if the other instance was first
+    try { fs.linkSync(tmp, file); } catch (e) {
+      if (e.code !== 'EEXIST') fs.copyFileSync(tmp, file); // a disk without hard links
+    } finally { fs.rmSync(tmp, { force: true }); }
+  }
+  return fs.readFileSync(file, 'utf8').trim();
+}
+
 /**
  * All configuration comes from environment variables so the same build runs
  * locally, in tests (fast simulator, temp DB) and behind a load balancer.
@@ -15,14 +28,7 @@ export function loadConfig(overrides = {}) {
 
   // A JWT secret must survive restarts, otherwise every token dies on deploy.
   let jwtSecret = env.JWT_SECRET;
-  if (!jwtSecret) {
-    const f = path.join(dataDir, '.jwt-secret');
-    if (fs.existsSync(f)) jwtSecret = fs.readFileSync(f, 'utf8').trim();
-    else {
-      jwtSecret = crypto.randomBytes(48).toString('hex');
-      fs.writeFileSync(f, jwtSecret, { mode: 0o600 });
-    }
-  }
+  if (!jwtSecret) jwtSecret = persisted(path.join(dataDir, '.jwt-secret'), () => crypto.randomBytes(48).toString('hex'));
 
   // The default admin password is printed in the README, so production never uses it:
   // without ADMIN_PASSWORD a random one is generated once and kept next to the database.
@@ -30,12 +36,10 @@ export function loadConfig(overrides = {}) {
   const production = env.NODE_ENV === 'production';
   if (!adminPassword && production) {
     const f = path.join(dataDir, '.admin-password');
-    if (fs.existsSync(f)) adminPassword = fs.readFileSync(f, 'utf8').trim();
-    else {
-      adminPassword = crypto.randomBytes(18).toString('base64url');
-      fs.writeFileSync(f, adminPassword, { mode: 0o600 });
+    adminPassword = persisted(f, () => {
       console.warn(`ADMIN_PASSWORD is not set: generated one, saved in ${f}`);
-    }
+      return crypto.randomBytes(18).toString('base64url');
+    });
   }
 
   return {

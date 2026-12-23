@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import WebSocket from 'ws';
 import { startServer } from '../src/server.js';
-import { loadConfig } from '../src/config.js';
+import { loadConfig, persisted } from '../src/config.js';
 import { MemoryLimiter } from '../src/auth.js';
 import { LLM } from '../src/ai/llm.js';
 import { Commentator } from '../src/ai/commentary.js';
@@ -309,4 +309,14 @@ test('admin password: a changed ADMIN_PASSWORD takes effect; production never us
 test('Ask: many signed-out fans behind one IP are not cut off at one fan\'s limit', async () => {
   const codes = await Promise.all(Array.from({ length: 45 }, () => post('/api/matches/demo/ask', { question: 'who is the top scorer?' }).then((r) => r.status)));
   assert.deepEqual([...new Set(codes)], [200]);
+});
+
+test('two instances starting together on one disk end up with the same generated secret', () => {
+  const d = tmp();
+  const f = path.join(d, 'vapid.json');
+  // the other instance creates the file while this one is still generating its own
+  const mine = persisted(f, () => { assert.equal(persisted(f, () => 'theirs'), 'theirs'); return 'mine'; });
+  assert.equal(mine, 'theirs');
+  assert.deepEqual(fs.readdirSync(d), ['vapid.json'], 'no temp files left');
+  fs.rmSync(d, { recursive: true, force: true });
 });

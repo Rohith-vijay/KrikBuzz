@@ -22,7 +22,7 @@ export class Store {
 
       match: p('SELECT * FROM matches WHERE id = ?'),
       matches: p('SELECT * FROM matches ORDER BY created_at'),
-      insertMatch: p('INSERT INTO matches (id, title, team_a, team_b, overs, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'),
+      insertMatch: p('INSERT OR IGNORE INTO matches (id, title, team_a, team_b, overs, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'),
       setMatchStatus: p('UPDATE matches SET status = ? WHERE id = ?'),
 
       maxSeq: p('SELECT MAX(seq) AS seq FROM balls WHERE match_id = ?'),

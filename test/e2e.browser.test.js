@@ -232,6 +232,64 @@ test('push: a wicket message from the push service becomes a notification', { sk
   await cdp.detach();
 });
 
+test('offline: the installed app opens cold with no server, on the saved scorecard, after a deploy', { skip }, async () => {
+  const own = fs.mkdtempSync(path.join(os.tmpdir(), 'krikbuzz-off-'));
+  const server = await startServer({ PORT: '0', DATA_DIR: own, BALL_INTERVAL_MS: '400', LOG_LEVEL: 'silent', LLM_DISABLED: 'true', JWT_SECRET: 's' });
+  const url = `http://localhost:${server.port}`;
+  const p = await browser.newPage();
+  const errs = [];
+  p.on('pageerror', (e) => errs.push(e.message));
+  await p.goto(url);
+  await p.evaluate(async () => { await navigator.serviceWorker.ready; });
+  await p.waitForFunction(() => navigator.serviceWorker.controller);
+  await p.waitForSelector('#feed li[data-seq]');
+  // leftovers of an older deploy in the cache must not be served to the current page
+  await p.evaluate(async () => {
+    const c = await caches.open((await caches.keys())[0]);
+    await c.put('/app.js', new Response('throw new Error("old deploy")', { headers: { 'content-type': 'text/javascript' } }));
+  });
+  await p.reload();
+  await p.waitForSelector('#feed li[data-seq]');
+  await new Promise((r) => setTimeout(r, 300));
+  await p.waitForFunction(() => document.querySelectorAll('#feed li[data-seq]').length >= 6);
+  const seen = await p.$eval('#feed li[data-seq]', (l) => Number(l.dataset.seq));
+  await p.goto('about:blank'); // the fan closes the app
+  await server.close(); // really gone, not emulated
+  await p.goto(`${url}/?source=pwa#card`);
+  await p.waitForFunction(() => /Showing the scorecard saved at/.test(document.querySelector('#offline').textContent), { timeout: 5000 })
+    .catch(async (e) => { throw new Error(`${e.message}; page: ${(await p.$eval('body', (b) => b.innerText)).slice(0, 600)}; ${errs}`); });
+  assert.match(await p.$eval('#panel-card', (b) => b.textContent), /Arjun Rao/);
+  const saved = await p.evaluate(() => Object.keys(localStorage).map((k) => localStorage.getItem(k)).filter((v) => v.includes('"balls"')).map((v) => JSON.parse(v).lastSeq)[0]);
+  assert.ok(saved >= seen, `saved ball ${saved}, but the fan had already seen ${seen}`);
+  assert.deepEqual(errs, []);
+  await p.close();
+  fs.rmSync(own, { recursive: true, force: true });
+});
+
+test('push: iPhone in Safari explains how to get alerts; a kept subscription is registered again', { skip }, async () => {
+  const p = await browser.newPage();
+  await p.setUserAgent({ userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1' });
+  await p.evaluateOnNewDocument(() => { delete window.PushManager; });
+  await p.goto(base);
+  await p.waitForSelector('#alertsBtn', { visible: true });
+  await p.click('#alertsBtn');
+  await p.waitForFunction(() => /Add to Home Screen/.test(document.querySelector('#toasts').textContent), { timeout: 5000 });
+  await p.close();
+
+  const q = await browser.newPage();
+  await q.evaluateOnNewDocument(() => {
+    const sub = (key, id) => ({ options: { applicationServerKey: key }, unsubscribe: async () => { current = null; return true; }, toJSON: () => ({ endpoint: `https://fcm.googleapis.com/fcm/send/${id}`, keys: { p256dh: 'k', auth: 'a' } }) });
+    let current = sub(new Uint8Array([1, 2, 3]).buffer, 'old-key');
+    PushManager.prototype.getSubscription = async () => current;
+    PushManager.prototype.subscribe = async (o) => (current = sub(o.applicationServerKey.buffer, 'new-key'));
+  });
+  await q.goto(base);
+  for (let i = 0; i < 50 && !srv.store.pushSubs('demo').length; i++) await new Promise((r) => setTimeout(r, 100));
+  assert.deepEqual(srv.store.pushSubs('demo').map((s) => s.endpoint), ['https://fcm.googleapis.com/fcm/send/new-key']);
+  srv.store.deletePush('https://fcm.googleapis.com/fcm/send/new-key'); // never call the real service from tests
+  await q.close();
+});
+
 test('offline: banner with the saved time, then recovers when back online', { skip }, async () => {
   await page.click('#tab-live');
   await page.setOfflineMode(true);

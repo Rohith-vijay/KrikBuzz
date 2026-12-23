@@ -10,7 +10,7 @@ A real-time cricket match centre for phones. It has a live scoreboard, a ball-by
 npm install
 cp .env.example .env      # optional: add GEMINI_API_KEY / GROQ_API_KEY (loaded automatically)
 npm start                 # http://localhost:3000
-npm test                  # 103 tests: unit, API contract, scale-out, regressions, and real-Chrome end-to-end
+npm test                  # 107 tests: unit, API contract, scale-out, regressions, and real-Chrome end-to-end
 npm run test:e2e          # just the browser suite (uses your installed Chrome; set CHROME_PATH if needed)
 npm run load -- http://localhost:3000 50 30    # 50 WebSocket fans for 30 s
 ```
@@ -101,11 +101,11 @@ Without `since`, the client gets only live events from now on. With `since`, it 
 
 **M7 Product quality.** Mobile-first layout with skeleton loading states, empty states ("Waiting for the first ball…", "No messages yet") and error states (retry, 422/429 messages, offline banner). It follows the WAI-ARIA tabs pattern with arrow, Home and End keys, has a skip link, visible focus and live regions. Wickets are announced assertively, there's an opt-in "read every ball" mode, and the predict box never steals focus. It respects `prefers-reduced-motion` and dark mode.
 
-**G1 Scale-out.** `docker compose up --build` runs two app instances, Redis and nginx on :8080. One instance holds a Redis lock (`SET NX PX`, renewed every 3 s) and runs the simulator. If it dies, the other takes over within about 10 s and resumes the same game from the DB. Both hubs subscribe to the match channel. Admin commands sent to the non-leader are forwarded over the bus (`202`). `test/scaleout.test.js` runs two real instances through fan-out, shared rate limits, forwarded admin commands and a leader failover. *It uses a small in-test Redis server; the path has not been run against a real Redis.*
+**G1 Scale-out.** `docker compose up --build` runs two app instances, Redis and nginx on :8080. One instance holds a Redis lock (`SET NX PX`, renewed every 3 s) and runs the simulator. If it dies, the other takes over within about 10 s and resumes the same game from the DB. Both hubs subscribe to the match channel. Admin commands sent to the non-leader are forwarded over the bus (`202`). `test/scaleout.test.js` runs two real instances through fan-out, shared rate limits, forwarded admin commands and a leader failover. That test uses a small in-test Redis server; the Docker setup was also run by hand with a real Redis 7 and nginx (50 fans gap-free, and a killed leader replaced in about 9 s).
 
 **G2 Innings summary.** When an innings ends, code picks 3 highlights (top bat, best bowler, biggest over). The LLM may only reword the headline, and that text must pass the grounding check. The summary is saved and pushed as a `summary` event.
 
-**Bonus.** Web Push wicket alerts (VAPID keys auto-generated, dead subscriptions pruned). Installable PWA whose service worker caches the shell and the latest scorecard, with the client also keeping the current game's balls in `localStorage`, so the scorecard opens offline. Voice "Ask the match" uses the Web Speech API (en-IN) and reads the answer aloud.
+**Bonus.** Web Push wicket alerts (VAPID keys auto-generated, dead subscriptions pruned). Installable PWA whose service worker caches the app shell while the client keeps the current game's balls in `localStorage`, so the scorecard opens with no connection, labelled with the time it was saved. On iPhone and iPad, where alerts only work from the home screen, the alerts button says how to add it. Voice "Ask the match" uses the Web Speech API (en-IN) and reads the answer aloud.
 
 ---
 
@@ -179,7 +179,7 @@ See `.env.example`. Key settings: `BALL_INTERVAL_MS` (default 2500, capped at 30
 
 ## Tests
 
-`npm test` runs 103 tests in about 20 seconds (files run in parallel).
+`npm test` runs 107 tests in about 20 seconds (files run in parallel).
 
 - `test/regression.test.js`: one test per bug found in the pre-submission audit. See [docs/engineering-log.md](docs/engineering-log.md) for what broke and why.
 - `test/scaleout.test.js`: two instances sharing one database over the Redis bus.
@@ -189,7 +189,7 @@ See `.env.example`. Key settings: `BALL_INTERVAL_MS` (default 2500, capped at 30
 - `test/contract.edge.test.js`: gzip, malformed input, chat sanitising, simulate validation, a second admin-created match, fan split and `me` rank, WS unknown match (4404), garbage or future `since`, memory replay with commentary, simulator recovery after a conflicting write, and a full restart on the same DB (seq continues, game resumes, DB replay).
 - `test/unit.platform.test.js`: LLM failover inside one call, per-provider circuit breakers, the overall timeout and the concurrency cap (with a faked `fetch`); the stranger guard; chase pace; asset fingerprinting (import rewrite, CSP hash, change detection).
 - `test/contract.web.test.js`: security headers on every response, CSP hash matches the inline script, `no-cache` index with hashed URLs and 304s, immutable assets, gzip, SPA routes vs real 404s, PWA and robots files, telemetry aggregation and validation, Ask refusing a stranger.
-- `test/e2e.browser.test.js`: headless Chrome against a real server. Covers live streaming and the title score, keyboard tabs with deep links and Back, the theme toggle surviving a reload, sign-up validation, predicting with the fan split, voice Ask, wicket notifications, chat counter, send and moderation, Ask, offline and recovery, mobile layout (no horizontal scroll, tap targets), an **axe-core audit of all six panels in both themes**, and zero JS errors or failed requests across the session.
+- `test/e2e.browser.test.js`: headless Chrome against a real server. Covers live streaming and the title score, keyboard tabs with deep links and Back, the theme toggle surviving a reload, sign-up validation, predicting with the fan split, voice Ask, wicket notifications, a cold offline start, chat counter, send and moderation, Ask, offline and recovery, mobile layout (no horizontal scroll, tap targets), an **axe-core audit of all six panels in both themes**, and zero JS errors or failed requests across the session.
 - `test/contract.test.js`: boots the real server on a random port with a fast simulator and checks the whole API contract above, including WS replay and reconnect, 50-client fan-out within 1 s, prediction locking, scoring, duplicate and concurrent submits, chat 422/429, and admin-only simulate.
 - `scripts/loadtest.js <url> <clients> <seconds>`: run against the live link. Reports per-ball latency and gaps, and reconnects 10% of clients mid-run.
 

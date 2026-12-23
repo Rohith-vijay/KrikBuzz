@@ -7,10 +7,17 @@ import { DatabaseSync } from 'node:sqlite';
  */
 export function openDb(file) {
   const db = new DatabaseSync(file);
+  db.exec('PRAGMA busy_timeout = 5000');
+  // two instances starting together on a new disk: SQLite does not wait its busy timeout for
+  // the switch to WAL, so wait here
+  for (let tries = 0; ; tries++) {
+    try { db.exec('PRAGMA journal_mode = WAL'); break; } catch (e) {
+      if (!/locked|busy/i.test(e.message) || tries >= 100) throw e;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+    }
+  }
   db.exec(`
-    PRAGMA journal_mode = WAL;
     PRAGMA synchronous = NORMAL;
-    PRAGMA busy_timeout = 5000;
     PRAGMA foreign_keys = ON;
 
     CREATE TABLE IF NOT EXISTS users (

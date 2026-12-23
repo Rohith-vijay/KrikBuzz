@@ -1,6 +1,6 @@
-import fs from 'node:fs';
 import path from 'node:path';
 import * as webpush from 'web-push';
+import { persisted } from './config.js';
 
 // The push services browsers actually use. Subscribing is open to guests, so without this list
 // anyone could register an arbitrary URL and have this server call it on every wicket.
@@ -18,12 +18,7 @@ export class Push {
     this.log = logger;
     let { publicKey, privateKey } = cfg.vapid;
     if (!publicKey || !privateKey) {
-      const f = path.join(cfg.dataDir, 'vapid.json');
-      if (fs.existsSync(f)) ({ publicKey, privateKey } = JSON.parse(fs.readFileSync(f, 'utf8')));
-      else {
-        ({ publicKey, privateKey } = webpush.generateVAPIDKeys());
-        fs.writeFileSync(f, JSON.stringify({ publicKey, privateKey }), { mode: 0o600 });
-      }
+      ({ publicKey, privateKey } = JSON.parse(persisted(path.join(cfg.dataDir, 'vapid.json'), () => JSON.stringify(webpush.generateVAPIDKeys()))));
     }
     this.publicKey = publicKey;
     webpush.setVapidDetails(cfg.vapid.subject, publicKey, privateKey);

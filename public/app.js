@@ -332,6 +332,11 @@ window.addEventListener('online', () => {
   if (S.ws?.readyState === 1) { $('offline').hidden = true; setConn('live', 'Live'); }
   reconnect();
 });
+// closing the app must leave the latest score behind, not the one from when it was opened
+// (while disconnected, the saved copy and its time are already right)
+const saveOnLeave = () => { if (S.balls.length && S.ws?.readyState === WebSocket.OPEN) saveCache(); };
+window.addEventListener('pagehide', saveOnLeave);
+document.addEventListener('visibilitychange', () => { if (document.hidden) saveOnLeave(); });
 window.addEventListener('offline', () => { setConn('down', 'Offline'); saveCache(); showOffline(); });
 document.addEventListener('visibilitychange', () => { if (!document.hidden) reconnect(); });
 
@@ -820,7 +825,11 @@ if (SR) {
       if (ev.error !== 'aborted') toast({ 'not-allowed': 'Microphone permission denied', 'no-speech': "Didn't hear anything, tap the mic to try again" }[ev.error] || 'Voice input failed, try typing');
     };
     rec.onend = () => {
-      if (!outcome) toast("Didn't catch that, tap the mic to try again"); rec = null; mic.classList.remove('listening'); mic.setAttribute('aria-label', 'Ask by voice'); };
+      if (!outcome) toast("Didn't catch that, tap the mic to try again");
+      rec = null;
+      mic.classList.remove('listening');
+      mic.setAttribute('aria-label', 'Ask by voice');
+    };
     rec.start();
   });
 }
@@ -829,11 +838,29 @@ if (SR) {
 async function setupPwa() {
   if (!('serviceWorker' in navigator)) return;
   const reg = await navigator.serviceWorker.register('/sw.js').catch(() => null);
-  if (!reg || !('PushManager' in window) || !('Notification' in window)) return;
   const btn = $('alertsBtn');
+  if (!reg || !('PushManager' in window) || !('Notification' in window)) {
+    // iPhone and iPad allow web push only for an app on the home screen: say so instead of hiding it
+    const ios = /iP(hone|ad|od)/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+    if (!ios || navigator.standalone) return;
+    btn.hidden = false;
+    btn.addEventListener('click', () => toast('For wicket alerts on iPhone or iPad: tap Share, then "Add to Home Screen", and open Krikbuzz from there'));
+    return;
+  }
+  const subscribe = async () => {
+    const { publicKey } = await api('/api/push/key');
+    const key = Uint8Array.from(atob(publicKey.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (publicKey.length % 4)) % 4)), (c) => c.charCodeAt(0));
+    let s = await reg.pushManager.getSubscription();
+    const old = s?.options?.applicationServerKey;
+    if (old && String(new Uint8Array(old)) !== String(key)) { await s.unsubscribe(); s = null; } // the server has new keys
+    s ||= await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
+    await api('/api/push/subscribe', { method: 'POST', body: { matchId: MATCH, subscription: s.toJSON() } });
+  };
   btn.hidden = false;
   const existing = await reg.pushManager.getSubscription();
   btn.setAttribute('aria-pressed', String(!!existing));
+  // the server may have lost this subscription (new database or keys): register it again on every visit
+  if (existing) subscribe().catch(async () => { if (navigator.onLine && !(await reg.pushManager.getSubscription())) btn.setAttribute('aria-pressed', 'false'); });
   btn.addEventListener('click', async () => {
     const sub = await reg.pushManager.getSubscription();
     if (sub) {
@@ -848,10 +875,7 @@ async function setupPwa() {
     btn.disabled = true;
     toast('Turning on wicket alerts…');
     try {
-      const { publicKey } = await api('/api/push/key');
-      const key = Uint8Array.from(atob(publicKey.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (publicKey.length % 4)) % 4)), (c) => c.charCodeAt(0));
-      const s = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
-      await api('/api/push/subscribe', { method: 'POST', body: { matchId: MATCH, subscription: s.toJSON() } });
+      await subscribe();
       btn.setAttribute('aria-pressed', 'true');
       toast("Wicket alerts on: we'll ping you when a wicket falls");
     } catch (err) {

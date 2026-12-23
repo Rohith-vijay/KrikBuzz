@@ -1,4 +1,5 @@
 // G1: two real app instances sharing one database, joined by the Redis bus.
+import { spawn } from 'node:child_process';
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -82,4 +83,21 @@ test('when the leader goes away the other instance carries on the same match, wi
   fan.ws.close();
   const seqs = fan.balls().map((x) => x.seq);
   seqs.forEach((s, i) => assert.equal(s, seqs[0] + i, 'contiguous across the failover'));
+});
+
+test('three instances starting at once on a new disk all come up', async () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'krikbuzz-boot-'));
+  const boot = () => new Promise((resolve) => {
+    let out = '';
+    const c = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'src/server.js'], {
+      env: { ...process.env, PORT: '0', DATA_DIR: d, LLM_DISABLED: 'true', AUTO_START_DEMO: 'false', NODE_ENV: 'production', ADMIN_PASSWORD: '', JWT_SECRET: '', REDIS_URL: '' },
+    });
+    const timer = setTimeout(() => c.kill(), 15_000);
+    const on = (x) => { out += x; if (/Krikbuzz Live on/.test(out)) c.kill(); };
+    c.stdout.on('data', on);
+    c.stderr.on('data', on);
+    c.on('exit', () => { clearTimeout(timer); resolve(out); });
+  });
+  for (const out of await Promise.all([boot(), boot(), boot()])) assert.match(out, /Krikbuzz Live on/);
+  fs.rmSync(d, { recursive: true, force: true });
 });

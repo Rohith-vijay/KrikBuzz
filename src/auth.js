@@ -43,7 +43,10 @@ export function makeAuth({ store, cfg }) {
       store.q.setPassword.run(await bcrypt.hash(cfg.adminPassword, 10), existing.id);
     }
     if (!existing) {
-      store.createUser({ email, passwordHash: await bcrypt.hash(cfg.adminPassword, 10), name: 'Match Admin', role: 'admin' });
+      const passwordHash = await bcrypt.hash(cfg.adminPassword, 10);
+      try { store.createUser({ email, passwordHash, name: 'Match Admin', role: 'admin' }); } catch (e) {
+        if (!store.userByEmail(email)) throw e; // otherwise another instance starting now was first
+      }
     } else if (existing.role !== 'admin') {
       store.q.setRole.run('admin', existing.id);
     }
