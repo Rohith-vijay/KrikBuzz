@@ -10,16 +10,54 @@ A real-time cricket match centre for phones. It has a live scoreboard, a ball-by
 npm install
 cp .env.example .env      # optional: add GEMINI_API_KEY / GROQ_API_KEY (loaded automatically)
 npm start                 # http://localhost:3000
-npm test                  # 107 tests: unit, API contract, scale-out, regressions, and real-Chrome end-to-end
+npm test                  # 112 tests: unit, API contract, scale-out, regressions, and real-Chrome end-to-end
 npm run test:e2e          # just the browser suite (uses your installed Chrome; set CHROME_PATH if needed)
 npm run load -- http://localhost:3000 50 30    # 50 WebSocket fans for 30 s
 ```
 
-Default admin (seeded on first boot): `admin@krikbuzz.dev` / `admin12345`. With `NODE_ENV=production` (the Dockerfile sets it) that default is never used: set `ADMIN_PASSWORD`, or a random one is generated in `DATA_DIR/.admin-password`. Set `JWT_SECRET` too (see `.env.example`).
+## Test logins
+
+| Role | Email | Password | Where |
+|---|---|---|---|
+| Fan | `fan@krikbuzz.dev` | `fan12345` | everywhere, including the live link (or sign up, it takes ten seconds) |
+| Admin | `admin@krikbuzz.dev` | `admin12345` | local runs only |
+
+An admin can pause the demo match, but it goes live again by itself after 60 s (`DEMO_AUTO_RESUME_MS`), and after any restart. With `NODE_ENV=production` (the Dockerfile sets it) the default admin password is never used: set `ADMIN_PASSWORD`, or a random one is generated in `DATA_DIR/.admin-password`. Set `JWT_SECRET` too (see `.env.example`).
+
+## Feature status
+
+| Brief | Status | Checked by |
+|---|---|---|
+| M1 Auth and roles | Done | contract tests, `check-live.js` |
+| M2 Live feed and scoreboard | Done | unit, contract, `check-live.js` |
+| M3 Realtime, reconnect replay | Done | contract, load test, `check-live.js` (50 fans) |
+| M4 Predictions, leaderboard | Done | unit, contract (parallel submits), `check-live.js` |
+| M5 Chat, rate limit, moderation | Done. Without an LLM key only the word list runs | unit, contract, `check-live.js` |
+| M6 AI commentary, Ask | Done. Needs an LLM key for AI lines; without one they are templates | unit, contract, `check-live.js` |
+| M7 Product quality | Done | real-Chrome tests, axe audit |
+| G1 Two instances with Redis | Done, run with Docker on one machine, not on a cloud host | `test/scaleout.test.js` |
+| G2 Innings summary | Done | unit tests |
+| Bonus: wicket push, offline scorecard, voice Ask | Done. Push and voice need HTTPS and a supported browser | real-Chrome tests |
+
+`node scripts/check-live.js <url>` tests a running deployment against the brief from the outside.
+
+## AI usage log
+
+AI coding tools were used throughout, as the rules allow. Commits written with Claude carry a `Co-Authored-By` line naming the model.
+
+| Dates | Tool | Used for |
+|---|---|---|
+| 21 Dec | Claude Opus 5.5 | first version of the server, client, AI features, tests, Docker setup |
+| 22 to 23 Dec | Claude Opus 5.6 | audit against the brief, bug fixes with a regression test each, scale-out tests, bonus features |
+| 23 Dec | Claude Opus 5.6 | review against the official brief: demo match always live, commentary for API-only clients, masked abuse, fan login, `check-live.js`, `ARCHITECTURE.md` |
+
+What went wrong with AI-written code, and how it was found, is in [docs/engineering-log.md](docs/engineering-log.md). Inside the product, the models are Gemini, Groq or OpenRouter (see *Stack*).
 
 ---
 
 ## Architecture
+
+The full design and its trade-offs are in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ```
  phone (PWA)  ── REST /api/* ──▶  Express API ──▶ SQLite (users, balls, predictions, chat, summaries)
@@ -97,7 +135,7 @@ Without `since`, the client gets only live events from now on. With `since`, it 
 
 **M5 Chat.** Sliding-window limit of 5 per 10 s per fan (Redis sorted set when scaled out). Moderation has two layers, a normalised word list (English plus Hinglish, catching leetspeak, letter stretching and spacing) and then an LLM classifier with a 3.5 s timeout. If the LLM is down, the word list alone decides. Blocked messages get **422** and are never stored or broadcast. Links are blocked.
 
-**M6 AI.** (a) Commentary for every ball, generated *after* the ball is published. Every ball is stored with a template line, and an AI line replaces it. Balls less than 5 s apart share one LLM call to stay inside small quotas, and no calls are made when nobody is watching. A ball the AI missed (slow provider, quota) goes along with a later call and its line is then replaced, for up to the last 48 balls. The model sees only the balls' JSON, and output that mentions a number not in the ball is thrown away and replaced by a template line. (b) "Ask the match": see below.
+**M6 AI.** (a) Commentary for every ball, generated *after* the ball is published. Every ball is stored with a template line, and an AI line replaces it. Balls less than 5 s apart share one LLM call to stay inside small quotas, and no calls are made when nobody is watching (no open socket, and no match read over the API in the last 30 s). A ball the AI missed (slow provider, quota) goes along with a later call and its line is then replaced, for up to the last 48 balls. The model sees only the balls' JSON, and output that mentions a number not in the ball is thrown away and replaced by a template line. (b) "Ask the match": see below.
 
 **M7 Product quality.** Mobile-first layout with skeleton loading states, empty states ("Waiting for the first ball…", "No messages yet") and error states (retry, 422/429 messages, offline banner). It follows the WAI-ARIA tabs pattern with arrow, Home and End keys, has a skip link, visible focus and live regions. Wickets are announced assertively, there's an opt-in "read every ball" mode, and the predict box never steals focus. It respects `prefers-reduced-motion` and dark mode.
 
@@ -179,7 +217,7 @@ See `.env.example`. Key settings: `BALL_INTERVAL_MS` (default 2500, capped at 30
 
 ## Tests
 
-`npm test` runs 107 tests in about 20 seconds (files run in parallel).
+`npm test` runs 112 tests in about 20 seconds (files run in parallel).
 
 - `test/regression.test.js`: one test per bug found in the pre-submission audit. See [docs/engineering-log.md](docs/engineering-log.md) for what broke and why.
 - `test/scaleout.test.js`: two instances sharing one database over the Redis bus.
