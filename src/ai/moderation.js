@@ -35,7 +35,21 @@ export function normalise(text) {
     .trim();
 }
 
+/** "f*cking", "b**ch": each * or # stands for one letter; the first letter and one more must match. */
+const MASKED = [...SUBSTRING_OK, 'shit', 'bitch', 'bastard', 'cunt', 'gandu', 'randi'];
+function maskedAbuse(text) {
+  return (String(text).toLowerCase().match(/[a-z][a-z*#]*[*#][a-z*#]*/g) || []).some((t) =>
+    MASKED.some((bad) => {
+      if (t.length < bad.length || t[0] !== bad[0]) return false;
+      const head = [...t.slice(0, bad.length)];
+      return head.some((c) => c === '*' || c === '#')
+        && head.every((c, i) => c === bad[i] || c === '*' || c === '#')
+        && head.filter((c, i) => c === bad[i]).length >= 2;
+    }));
+}
+
 export function localCheck(text) {
+  if (maskedAbuse(text)) return { allowed: false, reason: 'abusive language', source: 'filter' };
   if (DEVANAGARI.test(String(text).normalize('NFC'))) return { allowed: false, reason: 'abusive language', source: 'filter' };
   const n = normalise(text);
   const dedup = (s) => s.replace(/(.)\1+/g, '$1');
