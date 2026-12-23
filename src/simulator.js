@@ -3,6 +3,8 @@ import { Commentator, templateCommentary } from './ai/commentary.js';
 import { generateSummary } from './ai/summary.js';
 import { buildScorecard } from './cricket/scoreboard.js';
 
+const DEMO = 'demo';
+
 /**
  * Drives one match: one delivery every `intervalMs`, forever (games loop).
  * The hot path per ball is: generate -> commit (ball + prediction scoring, one
@@ -152,6 +154,7 @@ export class SimulatorManager {
     this.deps = deps;
     this.sims = new Map();
     this.leader = false;
+    this.resumeTimer = null;
   }
 
   get(matchId) { return this.sims.get(matchId); }
@@ -167,13 +170,26 @@ export class SimulatorManager {
 
   startAll() {
     this.leader = true;
+    // the demo match is always live, even if an admin stopped it before a restart
+    if (this.deps.demoAutoResumeMs && this.deps.store.match(DEMO)) this.deps.store.setMatchStatus(DEMO, 'live');
     for (const m of this.deps.store.matches()) if (m.status === 'live') this.ensure(m.id).start();
   }
 
   stopAll() {
     this.leader = false;
+    clearTimeout(this.resumeTimer);
     for (const s of this.sims.values()) s.stop();
     this.sims.clear();
+  }
+
+  /** An admin may hold the demo match for a moment, never switch it off for everyone. */
+  resumeDemoLater() {
+    clearTimeout(this.resumeTimer);
+    if (!this.deps.demoAutoResumeMs) return;
+    this.resumeTimer = setTimeout(() => {
+      try { this.control(DEMO, { action: 'start' }); } catch (e) { this.deps.logger?.error?.('demo resume failed', e.message); }
+    }, this.deps.demoAutoResumeMs);
+    this.resumeTimer.unref?.();
   }
 
   control(matchId, { action = 'start', intervalMs } = {}) {
@@ -190,6 +206,10 @@ export class SimulatorManager {
       case 'speed': sim.setSpeed(Number(intervalMs)); break;
       case 'status': break;
       default: throw Object.assign(new Error(`unknown action ${action}`), { status: 400 });
+    }
+    if (matchId === DEMO) {
+      if (action === 'pause' || action === 'stop') this.resumeDemoLater();
+      else if (action === 'start' || action === 'resume') clearTimeout(this.resumeTimer);
     }
     if (intervalMs && action !== 'speed') sim.setSpeed(Number(intervalMs));
     return sim.status();

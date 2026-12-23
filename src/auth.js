@@ -52,8 +52,18 @@ export function makeAuth({ store, cfg }) {
     }
   }
 
+  /** The reviewers' fan login. Never touches an account that already exists. */
+  async function seedDemoFan() {
+    const email = cfg.demoFanEmail;
+    if (!cfg.demoFanPassword || email === cfg.adminEmail || store.userByEmail(email)) return;
+    const passwordHash = await bcrypt.hash(cfg.demoFanPassword, 10);
+    try { store.createUser({ email, passwordHash, name: 'Demo Fan', role: 'fan' }); } catch (e) {
+      if (!store.userByEmail(email)) throw e; // otherwise another instance starting now was first
+    }
+  }
+
   const dummyHash = bcrypt.hashSync('not-a-real-password', 10);
-  return { sign, publicUser, optional, required, role, seedAdmin, dummyHash, hash: (p) => bcrypt.hash(p, 10), compare: bcrypt.compare };
+  return { sign, publicUser, optional, required, role, seedAdmin, seedDemoFan, dummyHash, hash: (p) => bcrypt.hash(p, 10), compare: bcrypt.compare };
 }
 
 /**

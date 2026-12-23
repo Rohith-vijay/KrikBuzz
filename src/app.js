@@ -22,7 +22,7 @@ const clean = (v) => String(v ?? '')
 const SIM_ACTIONS = new Set(['start', 'pause', 'resume', 'stop', 'step', 'speed', 'status']);
 const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 
-export function createApp({ cfg, store, bus, auth, llm, sims, push, limiter, hub, startedAt = Date.now() }) {
+export function createApp({ cfg, store, bus, auth, llm, sims, push, limiter, hub, onMatchRead = () => {}, startedAt = Date.now() }) {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
@@ -145,6 +145,7 @@ export function createApp({ cfg, store, bus, auth, llm, sims, push, limiter, hub
   app.get('/api/auth/me', auth.required, (req, res) => res.json({ user: auth.publicUser(req.user) }));
 
   // ---------------- matches & balls ----------------
+  app.use('/api/matches', (_req, _res, next) => { onMatchRead(); next(); });
   app.get('/api/matches', (_req, res) => {
     res.json({
       matches: store.matches().map((m) => ({ ...m, lastSeq: store.maxSeq(m.id), score: store.score(m.id) })),

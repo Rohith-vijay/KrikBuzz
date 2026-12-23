@@ -32,6 +32,7 @@ export async function startServer(overrides = {}) {
 
   const auth = makeAuth({ store, cfg });
   await auth.seedAdmin();
+  await auth.seedDemoFan();
   const llm = new LLM(cfg.llm, log);
   const push = new Push({ cfg, store, logger: log });
 
@@ -43,16 +44,18 @@ export async function startServer(overrides = {}) {
     overs: cfg.matchOvers,
   });
 
-  // AI commentary is only worth its quota when someone is watching. With Redis the fans may
-  // be on another instance, so there it always runs.
+  // AI commentary is only worth its quota when someone is watching: a socket is open, or a
+  // client read a match over REST in the last 30 s. With Redis the fans may be on another
+  // instance, so there it always runs.
+  let lastRead = 0;
   const commentator = new Commentator(llm, {
     gapMs: cfg.llm.commentaryGapMs,
-    hasAudience: () => bus.kind !== 'local' || hub.stats.connections > 0,
+    hasAudience: () => bus.kind !== 'local' || hub.stats.connections > 0 || Date.now() - lastRead < 30_000,
   });
-  const sims = new SimulatorManager({ store, bus, llm, push, commentator, intervalMs: cfg.ballIntervalMs, logger: log });
+  const sims = new SimulatorManager({ store, bus, llm, push, commentator, intervalMs: cfg.ballIntervalMs, demoAutoResumeMs: cfg.demoAutoResumeMs, logger: log });
   const server = http.createServer();
   const hub = new Hub({ server, store, bus, logger: log, replayMax: cfg.replayMax });
-  const app = createApp({ cfg, store, bus, auth, llm, sims, push, limiter, hub });
+  const app = createApp({ cfg, store, bus, auth, llm, sims, push, limiter, hub, onMatchRead: () => { lastRead = Date.now(); } });
   server.on('request', app);
 
   // admin commands sent to a non-leader instance arrive over the bus

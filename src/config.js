@@ -54,6 +54,10 @@ export function loadConfig(overrides = {}) {
     ballIntervalMs: int(env.BALL_INTERVAL_MS, 2500),
     matchOvers: int(env.MATCH_OVERS, 10),
     autoStartDemo: env.AUTO_START_DEMO !== 'false',
+    demoAutoResumeMs: int(env.DEMO_AUTO_RESUME_MS, 60_000), // 0 = an admin pause lasts until resumed
+    // a shared fan login for reviewers; it has no more rights than any sign-up
+    demoFanEmail: (env.DEMO_FAN_EMAIL || 'fan@krikbuzz.dev').toLowerCase(),
+    demoFanPassword: env.DEMO_FAN_PASSWORD ?? 'fan12345', // empty = do not create it
     replayMax: int(env.REPLAY_MAX_BALLS, 5000),
     redisUrl: env.REDIS_URL || '',
     instanceId: env.INSTANCE_ID || `${process.pid}-${crypto.randomBytes(3).toString('hex')}`,
