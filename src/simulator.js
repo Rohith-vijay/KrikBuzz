@@ -122,9 +122,12 @@ export class Simulator {
   }
 
   async commentate(msg, template) {
-    const { text, source } = await this.commentator.line(msg, template);
-    if (text !== template) this.store.setCommentary(this.matchId, msg.seq, text);
-    await this.bus.publish(this.matchId, { type: 'commentary', matchId: this.matchId, seq: msg.seq, text, source, ts: Date.now() });
+    const show = ({ text, source }) => {
+      if (text !== template) this.store.setCommentary(this.matchId, msg.seq, text);
+      return this.bus.publish(this.matchId, { type: 'commentary', matchId: this.matchId, seq: msg.seq, text, source, ts: Date.now() });
+    };
+    const late = (line) => { try { show(line).catch(() => {}); } catch (e) { this.log.warn?.(`late commentary: ${e.message}`); } };
+    await show(await this.commentator.line(msg, template, late));
   }
 
   async summarise(msg) {

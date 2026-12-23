@@ -106,12 +106,17 @@ export async function generateBatch(llm, items) {
  * Every ball gets a line, within a free-tier quota. A ball every 2.5 s is 24 a minute,
  * more than small LLM plans allow, so balls that arrive within `gapMs` of the last call
  * share the next one: ~12 calls a minute however many matches are running.
- * With nobody watching, balls keep their template line and cost nothing.
+ * With nobody watching, no calls are made.
+ *
+ * A ball the AI missed (slow provider, quota, no audience, rejected line) shows its template
+ * at once and goes on the `late` list. Later calls carry a few late balls along, newest
+ * first, so catching up costs no extra calls; `onLate` then replaces the template.
  */
 export class Commentator {
-  constructor(llm, { gapMs = 5000, maxBatch = 8, hasAudience = () => true } = {}) {
-    Object.assign(this, { llm, gapMs, maxBatch, hasAudience });
+  constructor(llm, { gapMs = 5000, maxBatch = 8, maxLate = 48, hasAudience = () => true } = {}) {
+    Object.assign(this, { llm, gapMs, maxBatch, maxLate, hasAudience });
     this.queue = [];
+    this.late = [];
     this.busy = false;
     this.lastCallAt = 0;
     this.timer = null;
@@ -122,18 +127,29 @@ export class Commentator {
     return this.llm.availableFor ? this.llm.availableFor('background') : this.llm.available;
   }
 
-  /** Resolves with { text, source }; never rejects. */
-  line(ball, template = templateCommentary(ball)) {
-    if (!this.usable() || !this.hasAudience()) return Promise.resolve({ text: template, source: 'template' });
+  /** Resolves with { text, source }; never rejects. `onLate` gets an AI line that arrives after that. */
+  line(ball, template = templateCommentary(ball), onLate = null) {
+    if (!this.usable() || !this.hasAudience()) {
+      this.missed({ ball, template, onLate, tries: 0 });
+      return Promise.resolve({ text: template, source: 'template' });
+    }
     return new Promise((resolve) => {
-      this.queue.push({ ball, template, resolve });
+      this.queue.push({ ball, template, resolve, onLate, tries: 0 });
       // a very fast simulator: the oldest balls settle for their template instead of piling up
       while (this.queue.length > this.maxBatch) {
         const old = this.queue.shift();
         old.resolve({ text: old.template, source: 'template' });
+        this.missed(old);
       }
       this.schedule();
     });
+  }
+
+  missed({ ball, template, onLate, tries }) {
+    if (!onLate || tries >= 3) return;
+    this.late.push({ ball, template, onLate, tries, resolve: ({ text, source }) => { if (source === 'llm') onLate({ text, source }); } });
+    this.late.sort((a, b) => a.ball.seq - b.ball.seq);
+    if (this.late.length > this.maxLate) this.late.splice(0, this.late.length - this.maxLate);
   }
 
   schedule() {
@@ -144,11 +160,17 @@ export class Commentator {
 
   async flush() {
     const items = this.queue.splice(0);
+    const room = this.maxBatch - items.length;
+    if (room > 0) items.unshift(...this.late.splice(-room));
     this.busy = true;
     this.lastCallAt = Date.now();
     let out = null;
     try { out = await generateBatch(this.llm, items); } catch { /* templates below */ }
-    items.forEach((it, i) => it.resolve(out?.[i] || { text: it.template, source: 'template' }));
+    items.forEach((it, i) => {
+      const r = out?.[i] || { text: it.template, source: 'template' };
+      it.resolve(r);
+      if (r.source !== 'llm') this.missed({ ...it, tries: it.tries + 1 });
+    });
     this.busy = false;
     this.schedule();
   }

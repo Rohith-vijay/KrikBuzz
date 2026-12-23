@@ -182,6 +182,29 @@ test('commentary: balls close together share one call; each line is checked agai
   assert.equal(calls.length, 2, 'no fans watching: no call');
 });
 
+test('commentary: a ball the AI missed gets its AI line with a later call, at no extra call', async () => {
+  const { balls } = play(4);
+  const calls = [];
+  let down = true;
+  let watching = true;
+  const llm = { available: true, complete: async ({ user }) => { const l = JSON.parse(user); calls.push(l.length); if (down) throw new Error('timeout'); return l.map((f) => `${f.id}|Lovely from ${f.batter}`).join('\n'); } };
+  const c = new Commentator(llm, { gapMs: 10, hasAudience: () => watching });
+  const late = [];
+  const line = (i) => c.line(balls[i], `T${i}`, (r) => late.push([balls[i].seq, r.source]));
+  assert.deepEqual(await line(0), { text: 'T0', source: 'template' }, 'shown at once, not held back');
+  watching = false;
+  assert.equal((await line(1)).source, 'template');
+  assert.deepEqual(calls, [1], 'nobody watching: no call');
+  watching = true;
+  down = false;
+  assert.equal((await line(2)).source, 'llm');
+  assert.deepEqual(late, [[1, 'llm'], [2, 'llm']]);
+  assert.deepEqual(calls, [1, 3]);
+  await line(3);
+  assert.deepEqual(calls, [1, 3, 1], 'nothing is sent twice');
+  assert.equal(late.length, 2);
+});
+
 test('rate limiter: waiting for Retry-After works even after hammering the button', async () => {
   const l = new MemoryLimiter();
   await l.hit('k', 1, 120);
@@ -281,4 +304,9 @@ test('admin password: a changed ADMIN_PASSWORD takes effect; production never us
     assert.ok(cfg.adminPassword.length >= 20);
     assert.equal(loadConfig({ NODE_ENV: 'production', DATA_DIR: d, ADMIN_PASSWORD: '' }).adminPassword, cfg.adminPassword, 'stable across restarts');
   } finally { console.warn = warn; fs.rmSync(d, { recursive: true, force: true }); }
+});
+
+test('Ask: many signed-out fans behind one IP are not cut off at one fan\'s limit', async () => {
+  const codes = await Promise.all(Array.from({ length: 45 }, () => post('/api/matches/demo/ask', { question: 'who is the top scorer?' }).then((r) => r.status)));
+  assert.deepEqual([...new Set(codes)], [200]);
 });

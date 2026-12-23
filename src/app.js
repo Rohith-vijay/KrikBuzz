@@ -59,6 +59,10 @@ export function createApp({ cfg, store, bus, auth, llm, sims, push, limiter, hub
     return bad(res, 429, 'Too many requests, slow down.', { retryAfterSeconds: retry });
   });
   const byIp = (req) => req.ip;
+  // signed-out fans share an IP on mobile networks and campus Wi-Fi, so an IP gets more room than one fan
+  const askPerFan = limit('ask', 20, 60_000, (req) => req.user.id);
+  const askPerIp = limit('ask-ip', 120, 60_000, byIp);
+  const askLimit = (req, res, next) => (req.user ? askPerFan : askPerIp)(req, res, next);
 
   const matchParam = (req, res, next) => {
     const m = store.match(req.params.id);
@@ -246,7 +250,7 @@ export function createApp({ cfg, store, bus, auth, llm, sims, push, limiter, hub
   }));
 
   // ---------------- ask the match ----------------
-  app.post('/api/matches/:id/ask', auth.optional, matchParam, limit('ask', 20, 60_000, (req) => req.user?.id || req.ip), wrap(async (req, res) => {
+  app.post('/api/matches/:id/ask', auth.optional, matchParam, askLimit, wrap(async (req, res) => {
     const question = clean(req.body?.question);
     if (!/[\p{L}\p{N}]/u.test(question)) return bad(res, 400, 'question is required');
     if (question.length > 300) return bad(res, 400, 'Questions are limited to 300 characters');
@@ -289,7 +293,7 @@ export function createApp({ cfg, store, bus, auth, llm, sims, push, limiter, hub
 
   // ---------------- push ----------------
   app.get('/api/push/key', (_req, res) => res.json({ publicKey: push?.publicKey || null }));
-  app.post('/api/push/subscribe', auth.optional, limit('push', 10, 60_000, byIp), (req, res) => {
+  app.post('/api/push/subscribe', auth.optional, limit('push', 60, 60_000, byIp), (req, res) => {
     const matchId = String(req.body?.matchId || 'demo');
     if (!store.match(matchId)) return bad(res, 404, 'Match not found');
     try {
