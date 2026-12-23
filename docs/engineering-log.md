@@ -38,6 +38,13 @@ Audit of 22 Dec 2026. The 75 tests that existed were all green. These bugs were 
 - Anyone could register any URL for push, and the server would call it on every wicket. Only real push services are accepted now.
 - The default Groq model had been retired, so every Groq call returned 404. Fake-provider tests could not see that; the first call with a real key did. The default is now `qwen/qwen3.8-27b`, and a 401, 403 or 404 pauses that provider for 10 minutes instead of being retried on every call.
 
+## Review against the official brief, 23 Dec
+
+- **An API-only client got no AI commentary.** The "is anyone watching" check only counted WebSockets, so a script reading `GET /balls` saw templates. Reading a match over the API now counts as watching for 30 s.
+- **Stopping the demo match was permanent.** An admin stop was stored, so even a restart did not bring it back, although the brief wants it always live. It now resumes after 60 s and on every start.
+- **Masked abuse got through** ("f*cking") when the LLM was off or slow. `*` and `#` now stand for a letter.
+- Six unit tests were reported as cancelled on Node 22 (fine on 24): fake fetches left no timer to keep the process alive.
+
 ## Known limits
 
 - **AI on free plans.** With real Groq and Gemini keys, a 45 s run on 22 Dec gave 13 of 18 balls an AI line and all 3 moderation checks a correct AI verdict in about 0.5 s. Missed balls now get their AI line with a later call. A run on 23 Dec gave 18 of 18, but Gemini was healthy then, so catching up has only been seen in the test, not against a real slow spell. Failover was checked with a bad key on each side. Groq's free plan allows 100 requests a day; after that, moderation and Ask go to Gemini, then to the word list and the rule-based answers. With the laptop busy running the test suite, 2 of 9 moderation checks missed the 3.5 s limit and used the word list, which let a threat through.
