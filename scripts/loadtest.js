@@ -1,8 +1,8 @@
 // Load test: N WebSocket fans on one match, measuring delivery of every ball.
 //   node scripts/loadtest.js [baseUrl] [clients] [seconds]
 //   node scripts/loadtest.js https://your-app.example 50 30
-// Reports per-ball latency (server emit -> client receive; exact when run on the
-// same host, otherwise also shows the spread between the first and last client),
+// Reports per-ball latency (server emit -> client receive, corrected for the clock
+// difference between the two machines), the spread between the first and last client,
 // gaps/duplicates per client, and a mid-run reconnect check for 10% of clients.
 import WebSocket from 'ws';
 
@@ -41,6 +41,28 @@ const pct = (arr, p) => {
   return s[Math.min(s.length - 1, Math.floor((p / 100) * s.length))];
 };
 
+// Server clock minus ours. Balls carry the server's timestamp, so without this a laptop
+// clock that is a few seconds off gives negative (or falsely slow) latencies. Each HTTP
+// Date header (whole seconds) bounds the offset; overlapping many samples narrows it.
+async function clockOffset() {
+  let lo = -Infinity;
+  let hi = Infinity;
+  const end = Date.now() + 4000;
+  while (Date.now() < end) {
+    const sent = Date.now();
+    const res = await fetch(`${base}/api/health`, { cache: 'no-store' });
+    const got = Date.now();
+    await res.arrayBuffer();
+    const sec = Date.parse(res.headers.get('date'));
+    lo = Math.max(lo, sec - got);
+    hi = Math.min(hi, sec + 1000 - sent);
+    await new Promise((r) => setTimeout(r, 37));
+  }
+  return { ms: Math.round((lo + hi) / 2), error: Math.ceil(Math.abs(hi - lo) / 2) };
+}
+const clock = await clockOffset();
+console.log(`Server clock is ${clock.ms} ms ahead of this computer (±${clock.error} ms); latencies are corrected for it`);
+
 console.log(`Connecting ${N} clients to ${wsUrl}/ws?matchId=demo for ${SECONDS}s…`);
 const t0 = Date.now();
 await Promise.all(Array.from({ length: N }, (_, i) => open(i)));
@@ -65,7 +87,7 @@ const latencies = [];
 const spreads = [];
 let complete = 0;
 for (const [, a] of arrivals) {
-  for (const rx of a.rx) latencies.push(rx - a.ts);
+  for (const rx of a.rx) latencies.push(rx + clock.ms - a.ts);
   if (a.rx.length) spreads.push(Math.max(...a.rx) - Math.min(...a.rx));
 }
 let gapClients = 0;

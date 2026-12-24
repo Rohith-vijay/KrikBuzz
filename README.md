@@ -1,5 +1,7 @@
 # Krikbuzz Live
 
+**Live:** https://krikbuzz-live-phy4.onrender.com
+
 A real-time cricket match centre for phones. It has a live scoreboard, a ball-by-ball feed with AI commentary, next-over predictions with a live leaderboard, moderated fan chat and "Ask the match". A built-in simulator keeps a demo match (`id = demo`) live forever. It bowls one ball every 2.5 s, and the games loop.
 
 - **Stack:** Node 22+ (24 recommended), Express 5, `ws`, SQLite (Node's built-in `node:sqlite`, WAL), optional Redis (ioredis), vanilla JS PWA (no build step).
