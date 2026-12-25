@@ -257,6 +257,10 @@ dialog form { padding: 20px; }
 
 /* compact header on small phones */
 .brand, .top-actions .btn-ghost { white-space: nowrap; }
+/* a long status ("Reconnecting…") shortens itself instead of pushing Sign in off the screen */
+.top-actions, .conn { min-width: 0; }
+.brand, .conn .dot, .top-actions button { flex: none; }
+.conn-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @media (max-width: 420px) {
   .acct-name { display: none; }
   .topbar { padding-left: 10px; padding-right: 10px; }

@@ -43,7 +43,10 @@ async function api(path, { method = 'GET', body } = {}) {
   } catch {
     throw Object.assign(new Error('Network error, check your connection.'), { status: 0 });
   }
-  const data = await res.json().catch(() => ({}));
+  const json = (res.headers.get('content-type') || '').includes('json');
+  // not our server talking: the host answers for it while it starts
+  if (!json && path.startsWith('/api/matches')) throw Object.assign(new Error('The server is starting, try again in a minute.'), { status: 503 });
+  const data = json ? await res.json().catch(() => ({})) : {};
   if (res.status === 401 && S.token && !path.startsWith('/api/auth/')) {
     setAuth(null, null);
     toast('Your session expired. Please sign in again.');
@@ -199,7 +202,11 @@ function restoreCache() {
   return true;
 }
 
+// On a free host the server sleeps when nobody is watching and needs about a minute to start.
+const isWaking = (err) => navigator.onLine && [0, 502, 503, 504].includes(err.status);
+
 async function loadInitial() {
+  const slow = setTimeout(() => { if (navigator.onLine) showOffline(true); }, 5000);
   try {
     const m = await api(`/api/matches/${encodeURIComponent(MATCH)}`);
     S.meta = m.match;
@@ -213,22 +220,30 @@ async function loadInitial() {
     S.lastSeq = balls.length ? balls[balls.length - 1].seq : m.lastSeq;
     S.prevResult = m.previousResult;
     saveCache();
+    $('offline').hidden = true;
   } catch (err) {
+    const waking = isWaking(err);
     if (!restoreCache()) {
+      if (waking) { showOffline(true); throw err; } // boot tries again; the loading shapes stay up
       $('heroLoading').hidden = true;
       $('feedLoading').hidden = true;
       $('feed').innerHTML = `<li class="over-break" role="alert">Couldn't load the match: ${esc(err.message)} <button class="link" id="retryLoad">Retry</button></li>`;
       $('retryLoad').onclick = () => location.reload();
       throw err;
     }
-    showOffline();
+    showOffline(waking);
+  } finally {
+    clearTimeout(slow);
   }
   renderAll();
 }
-function showOffline() {
+function showOffline(waking = false) {
   const c = JSON.parse(localStorage.getItem(CACHE_KEY) || 'null');
   const at = c?.at ? new Date(c.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : null;
-  $('offline').textContent = `You're offline. Showing the scorecard saved${at ? ` at ${at}` : ''}; it updates when you reconnect.`;
+  const saved = `Showing the scorecard saved${at ? ` at ${at}` : ''}`;
+  $('offline').textContent = waking
+    ? `Our server is waking up. The match will be live in about a minute, stay tuned!${S.balls.length ? ` ${saved}.` : ''}`
+    : `You're offline. ${saved}; it updates when you reconnect.`;
   $('offline').hidden = false;
 }
 
@@ -994,7 +1009,8 @@ if (location.hash) selectTab(tabFromHash(), false, { push: false });
 renderAccount();
 renderAdmin();
 renderMyPredictions();
-loadInitial().then(() => connect(), () => setTimeout(connect, 2000));
+const boot = () => loadInitial().then(() => connect(), (err) => setTimeout(isWaking(err) ? boot : connect, 2000));
+boot();
 // not needed for the first paint: chat history and the service worker wait for an idle moment
 const idle = window.requestIdleCallback || ((fn) => setTimeout(fn, 300));
 idle(() => loadChat(), { timeout: 2000 });

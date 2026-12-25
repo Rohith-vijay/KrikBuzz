@@ -1,5 +1,5 @@
 // Krikbuzz Live service worker: offline app shell, and wicket push notifications.
-const VERSION = 'kb-v4';
+const VERSION = 'kb-v5';
 const SHELL = ['/', '/index.html', '/styles.css', '/app.js', '/shared/scoreboard.js', '/manifest.webmanifest', '/icons/icon.svg', '/icons/icon-192.png'];
 
 self.addEventListener('install', (e) => {
@@ -15,16 +15,31 @@ self.addEventListener('fetch', (e) => {
   // never answer for the API: the page keeps its own scorecard with the time it was saved, and must
   // know that it is offline to say so
   if (url.pathname.startsWith('/api/')) return;
-  // app shell: network first (fresh after every deploy), cached copy when offline. Every page is
-  // the same document, so it has one entry; assets match their exact ?v= first, so an offline
-  // page never runs a script from an older deploy.
-  const page = e.request.mode === 'navigate';
-  const key = page ? '/' : e.request;
-  e.respondWith(fetch(e.request).then((res) => {
-    if (res.ok) { const copy = res.clone(); caches.open(VERSION).then((c) => c.put(key, copy)); }
-    return res;
-  }).catch(async () => (await caches.match(key)) || (await caches.match(key, { ignoreSearch: true })) || Response.error()));
+  // Every page is the same document, so it has one entry.
+  e.respondWith(shell(e.request, e.request.mode === 'navigate' ? '/' : e.request, url.searchParams.has('v')));
 });
+
+// App shell: network first (fresh after every deploy), our copy when offline or when the server takes
+// over 4 s. On a free host that is a server waking up: the page then opens at once and says so. The host
+// may also answer for a sleeping server with a page of its own, which must not be kept as ours.
+let slowUntil = 0; // once one file has timed out, the others need not wait as well
+async function shell(request, key, versioned) {
+  const exact = await caches.match(key);
+  if (exact && versioned) return exact; // ?v= is a hash of the content, so this copy cannot be stale
+  const copy = exact || await caches.match(key, { ignoreSearch: true });
+  const network = fetch(request).then((res) => {
+    const ours = res.headers.has('x-krikbuzz');
+    if (ours) slowUntil = 0;
+    if (res.ok && ours) { const c = res.clone(); caches.open(VERSION).then((cache) => cache.put(key, c)); }
+    return ours || !copy ? res : copy;
+  });
+  if (!copy) return network.catch(() => Response.error());
+  const giveUp = new Promise((r) => {
+    const t = setTimeout(() => { slowUntil = Date.now() + 30_000; r(copy); }, Date.now() < slowUntil ? 0 : 4000);
+    network.then(() => clearTimeout(t), () => clearTimeout(t));
+  });
+  return Promise.race([network.catch(() => copy), giveUp]);
+}
 
 self.addEventListener('push', (e) => {
   let data = {};

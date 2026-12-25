@@ -12,7 +12,7 @@ A real-time cricket match centre for phones. It has a live scoreboard, a ball-by
 npm install
 cp .env.example .env      # optional: add GEMINI_API_KEY / GROQ_API_KEY (loaded automatically)
 npm start                 # http://localhost:3000
-npm test                  # 109 tests: unit, API contract, scale-out, regressions, and real-Chrome end-to-end
+npm test                  # 110 tests: unit, API contract, scale-out, regressions, and real-Chrome end-to-end
 npm run test:e2e          # just the browser suite (uses your installed Chrome; set CHROME_PATH if needed)
 npm run load -- http://localhost:3000 50 30    # 50 WebSocket fans for 30 s
 ```
@@ -199,4 +199,4 @@ See `.env.example`. Key settings: `BALL_INTERVAL_MS` (default 2500, capped at 30
 
 `Dockerfile` (Node 24 alpine, data in `/data`), `render.yaml` (Render blueprint, free plan) and `docker-compose.yml` (two instances, Redis and nginx). Any host that supports WebSockets works; without a persistent volume, accounts, predictions and ball history start again whenever the server restarts. Behind a proxy, make sure the WebSocket `Upgrade` header is forwarded (see `deploy/nginx.conf`).
 
-**The live link is on Render's free plan.** After 15 minutes without visitors it sleeps: the next visit takes about a minute to open, and the match, accounts and leaderboard start afresh. Adding a disk (see `render.yaml`) keeps them.
+**The live link is on Render's free plan.** After 15 minutes without visitors it sleeps: the next visit takes about a minute to open (a first-time visitor sees Render's loading page, a returning one sees the app with a "waking up" message), and the match, accounts and leaderboard start afresh. Adding a disk (see `render.yaml`) keeps them.

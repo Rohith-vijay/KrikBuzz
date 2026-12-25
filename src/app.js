@@ -33,6 +33,7 @@ export function createApp({ cfg, store, bus, auth, llm, sims, push, limiter, hub
   app.use(express.json({ limit: '16kb' }));
   app.use((req, res, next) => {
     res.set({
+      'X-Krikbuzz': '1', // tells the service worker this is our answer, not the host's "starting up" page
       'X-Content-Type-Options': 'nosniff',
       'Referrer-Policy': 'strict-origin-when-cross-origin',
       'X-Frame-Options': 'DENY',

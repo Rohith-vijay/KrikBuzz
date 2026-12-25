@@ -6,6 +6,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -386,6 +387,45 @@ test('server came back with an empty database and is already ahead: old and new 
     const real = new Map((await balls()).map((b) => [b.seq, b.ts]));
     assert.ok(kept.length > seen);
     assert.deepEqual(kept.filter(([seq, ts]) => real.get(seq) !== ts), []);
+  } finally {
+    await ctx.close();
+    await s.close();
+  }
+});
+
+test('sleeping server: a returning fan is told it is waking up, then the match starts by itself', { skip }, async () => {
+  const boot = (port) => startServer({
+    PORT: String(port), DATA_DIR: fs.mkdtempSync(path.join(os.tmpdir(), 'krikbuzz-e2e-sleep-')), BALL_INTERVAL_MS: '200', LOG_LEVEL: 'silent', LLM_DISABLED: 'true', JWT_SECRET: 'e2e-secret',
+  });
+  const live = () => document.querySelector('.conn-text').textContent === 'Live' && document.querySelector('#offline').hidden && document.querySelectorAll('#feed li[data-seq]').length > 0;
+  let s = await boot(0);
+  const { port } = s;
+  const ctx = await browser.createBrowserContext();
+  try {
+    const p = await ctx.newPage();
+    await p.goto(`http://localhost:${port}`, { waitUntil: 'domcontentloaded' });
+    await p.waitForFunction(live, { timeout: 10_000 });
+    await p.evaluate(() => navigator.serviceWorker.ready.then(() => 1));
+    // the host answers with its own page, or with nothing at all; with and without a saved scorecard
+    for (const [hangs, saved] of [[false, true], [false, false], [true, false]]) {
+      await s.close();
+      const host = http.createServer((_req, res) => { if (!hangs) res.setHeader('content-type', 'text/html').end('<h1>HOST PAGE</h1>'); });
+      await new Promise((r) => host.listen(port, r));
+      try {
+        if (!saved) await p.evaluateOnNewDocument(() => { if (!window.name) { localStorage.clear(); window.name = 'cleared'; } });
+        await p.evaluate(() => { window.name = ''; });
+        await p.goto(`http://localhost:${port}`, { waitUntil: 'domcontentloaded', timeout: 15_000 });
+        await p.waitForFunction(() => /server is waking up/.test(document.querySelector('#offline:not([hidden])')?.textContent), { timeout: 20_000 });
+        assert.equal(await p.$eval('#hero', (e) => !e.hidden), saved);
+        await p.setViewport({ width: 390, height: 700 }); // the longer status must not push Sign in off a phone
+        assert.ok(await p.evaluate(() => { document.querySelector('.conn-text').textContent = 'Catching up 100 balls…'; return document.querySelector('#accountBtn').getBoundingClientRect().right <= 390; }));
+      } finally {
+        host.closeAllConnections();
+        await new Promise((r) => host.close(r));
+      }
+      s = await boot(port);
+      await p.waitForFunction(live, { timeout: 20_000 });
+    }
   } finally {
     await ctx.close();
     await s.close();
