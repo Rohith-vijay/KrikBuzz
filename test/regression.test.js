@@ -205,6 +205,27 @@ test('commentary: a ball the AI missed gets its AI line with a later call, at no
   assert.equal(late.length, 2);
 });
 
+test('commentary: a free daily quota lasts the whole day, even with someone always watching', async () => {
+  const { balls } = play(1);
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  try {
+    const at = [];
+    const sizes = [];
+    const llm = { available: true, complete: async ({ user }) => { const l = JSON.parse(user); at.push(now); sizes.push(l.length); return l.map((f) => `${f.id}|Lovely from ${f.batter}`).join('\n'); } };
+    const c = new Commentator(llm, { gapMs: 0, dailyCalls: 430 });
+    const start = now;
+    const day = 86_400_000;
+    let upgraded = 0;
+    for (let i = 0; now < start + day; i++, now += 2500) await c.line({ ...balls[0], seq: i + 1 }, 'T', () => { upgraded++; });
+    assert.ok(at.length > 450 && at.length <= 500, `${at.length} calls in a day`);
+    assert.ok(at.at(-1) > start + day - 600_000, 'still going at the end of the day');
+    assert.equal(sizes.at(-1), 8, 'a rare call carries a full batch');
+    assert.ok(upgraded > 2000, `${upgraded} template lines replaced later`);
+  } finally { Date.now = realNow; }
+});
+
 test('rate limiter: waiting for Retry-After works even after hammering the button', async () => {
   const l = new MemoryLimiter();
   await l.hit('k', 1, 120);

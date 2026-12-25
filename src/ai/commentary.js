@@ -111,10 +111,16 @@ export async function generateBatch(llm, items) {
  * A ball the AI missed (slow provider, quota, no audience, rejected line) shows its template
  * at once and goes on the `late` list. Later calls carry a few late balls along, newest
  * first, so catching up costs no extra calls; `onLate` then replaces the template.
+ *
+ * `dailyCalls` spreads a free plan's daily quota over the day. Up to `burst` calls are saved
+ * up while nobody watches. Below half of that, balls show their template at once and one call
+ * per four gaps upgrades them; at zero, a call is made whenever the allowance has grown by one.
  */
 export class Commentator {
-  constructor(llm, { gapMs = 5000, maxBatch = 8, maxLate = 48, hasAudience = () => true } = {}) {
-    Object.assign(this, { llm, gapMs, maxBatch, maxLate, hasAudience });
+  constructor(llm, { gapMs = 5000, maxBatch = 8, maxLate = 48, dailyCalls = Infinity, burst = 60, hasAudience = () => true } = {}) {
+    Object.assign(this, { llm, gapMs, maxBatch, maxLate, dailyCalls, burst, hasAudience });
+    this.allowance = burst;
+    this.allowanceAt = Date.now();
     this.queue = [];
     this.late = [];
     this.busy = false;
@@ -127,10 +133,25 @@ export class Commentator {
     return this.llm.availableFor ? this.llm.availableFor('background') : this.llm.available;
   }
 
+  /** Calls we may make right now without using up the day's quota early. */
+  callsLeft() {
+    if (!Number.isFinite(this.dailyCalls)) return Infinity;
+    const now = Date.now();
+    this.allowance = Math.min(this.burst, this.allowance + ((now - this.allowanceAt) * this.dailyCalls) / 86_400_000);
+    this.allowanceAt = now;
+    return this.allowance;
+  }
+
   /** Resolves with { text, source }; never rejects. `onLate` gets an AI line that arrives after that. */
   line(ball, template = templateCommentary(ball), onLate = null) {
     if (!this.usable() || !this.hasAudience()) {
       this.missed({ ball, template, onLate, tries: 0 });
+      return Promise.resolve({ text: template, source: 'template' });
+    }
+    const left = this.callsLeft();
+    if (left < this.burst / 2) {
+      this.missed({ ball, template, onLate, tries: 0 });
+      if (left >= 1 && !this.busy && !this.timer && Date.now() - this.lastCallAt >= this.gapMs * 4) this.flush();
       return Promise.resolve({ text: template, source: 'template' });
     }
     return new Promise((resolve) => {
@@ -162,7 +183,10 @@ export class Commentator {
     const items = this.queue.splice(0);
     const room = this.maxBatch - items.length;
     if (room > 0) items.unshift(...this.late.splice(-room));
+    if (!items.length) return;
     this.busy = true;
+    this.callsLeft();
+    this.allowance -= 1;
     this.lastCallAt = Date.now();
     let out = null;
     try { out = await generateBatch(this.llm, items); } catch { /* templates below */ }

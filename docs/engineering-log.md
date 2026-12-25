@@ -38,6 +38,7 @@ Audit of 22 Dec 2026. The 75 tests that existed were all green. These bugs were 
 - Anyone could register any URL for push, and the server would call it on every wicket. Only real push services are accepted now.
 - The default Groq model had been retired, so every Groq call returned 404. Fake-provider tests could not see that; the first call with a real key did. The default is now `qwen/qwen3.8-27b`, and a 401, 403 or 404 pauses that provider for 10 minutes instead of being retried on every call.
 - **On a host without a disk, an old sign-in could open a stranger's account.** Tokens held only the user id, and ids start again when the database is lost, while the signing secret stays the same. Found when moving the live link to a free plan. Tokens now also hold the sign-up time. The live feed had a milder version: a fan reconnecting to a server that had restarted empty and already moved ahead would mix old and new balls. The server now says which match history it has.
+- **AI commentary stopped after about 42 minutes a day.** One call every 5 s uses up Gemini's 500 free requests, and the live link then showed template lines until the next day. Found on 25 Dec by asking the provider why it answered 429. Calls are now spread over the day: full speed for the first few minutes of a visit, then fewer. A test simulates 24 hours of constant viewing. The allowance is kept in memory, so a server that restarts many times in a day could still run out.
 
 ## Known limits
 

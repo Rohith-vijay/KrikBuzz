@@ -68,6 +68,7 @@ export function loadConfig(overrides = {}) {
       model: env.LLM_MODEL || '',
       timeoutMs: int(env.LLM_TIMEOUT_MS, 4000),
       commentaryGapMs: int(env.LLM_COMMENTARY_GAP_MS, 5000),
+      commentaryDailyCalls: int(env.LLM_COMMENTARY_DAILY_CALLS, 430),
       disabled: env.LLM_DISABLED === 'true',
     },
     vapid: {

@@ -47,6 +47,7 @@ export async function startServer(overrides = {}) {
   // be on another instance, so there it always runs.
   const commentator = new Commentator(llm, {
     gapMs: cfg.llm.commentaryGapMs,
+    dailyCalls: cfg.llm.commentaryDailyCalls || Infinity,
     hasAudience: () => bus.kind !== 'local' || hub.stats.connections > 0,
   });
   const sims = new SimulatorManager({ store, bus, llm, push, commentator, intervalMs: cfg.ballIntervalMs, logger: log });

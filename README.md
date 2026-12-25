@@ -12,7 +12,7 @@ A real-time cricket match centre for phones. It has a live scoreboard, a ball-by
 npm install
 cp .env.example .env      # optional: add GEMINI_API_KEY / GROQ_API_KEY (loaded automatically)
 npm start                 # http://localhost:3000
-npm test                  # 110 tests: unit, API contract, scale-out, regressions, and real-Chrome end-to-end
+npm test                  # 111 tests: unit, API contract, scale-out, regressions, and real-Chrome end-to-end
 npm run test:e2e          # just the browser suite (uses your installed Chrome; set CHROME_PATH if needed)
 npm run load -- http://localhost:3000 50 30    # 50 WebSocket fans for 30 s
 ```
@@ -101,7 +101,7 @@ Without `since`, the client gets only live events from now on. With `since`, it 
 
 **M5 Chat.** Sliding-window limit of 5 per 10 s per fan (Redis sorted set when scaled out). Moderation has two layers, a normalised word list (English plus Hinglish, catching leetspeak, letter stretching and spacing) and then an LLM classifier with a 3.5 s timeout. If the LLM is down, the word list alone decides. Blocked messages get **422** and are never stored or broadcast. Links are blocked.
 
-**M6 AI.** (a) Commentary for every ball, generated *after* the ball is published. Every ball is stored with a template line, and an AI line replaces it. Balls less than 5 s apart share one LLM call to stay inside small quotas, and no calls are made when nobody is watching. A ball the AI missed (slow provider, quota) goes along with a later call and its line is then replaced, for up to the last 48 balls. The model sees only the balls' JSON, and output that mentions a number not in the ball is thrown away and replaced by a template line. (b) "Ask the match": see below.
+**M6 AI.** (a) Commentary for every ball, generated *after* the ball is published. Every ball is stored with a template line, and an AI line replaces it. Balls less than 5 s apart share one LLM call to stay inside small quotas, and no calls are made when nobody is watching. A ball the AI missed (slow provider, quota) goes along with a later call and its line is then replaced, for up to the last 48 balls. Calls are also spread over the day (`LLM_COMMENTARY_DAILY_CALLS`, 430), because Gemini's free plan stops at 500 a day: a visit starts with a few minutes of AI lines for every ball, then more balls keep their template line. The model sees only the balls' JSON, and output that mentions a number not in the ball is thrown away and replaced by a template line. (b) "Ask the match": see below.
 
 **M7 Product quality.** Mobile-first layout with skeleton loading states, empty states ("Waiting for the first ball…", "No messages yet") and error states (retry, 422/429 messages, offline banner). It follows the WAI-ARIA tabs pattern with arrow, Home and End keys, has a skip link, visible focus and live regions. Wickets are announced assertively, there's an opt-in "read every ball" mode, and the predict box never steals focus. It respects `prefers-reduced-motion` and dark mode.
 
@@ -147,7 +147,7 @@ Unit tests feed a fake LLM made-up numbers ("averages 52.3", "141 kph") and chec
 | 4 | **Chat and moderation** | 100k fans means thousands of messages a second: LLM cost and rate limits, and an unreadable stream. | Shard rooms, add slow mode, sample what each fan sees, moderate with a local classifier first and the LLM only for borderline messages. |
 | 5 | **Ask the match** | LLM calls per question. | Deterministic answers are already free. Cache answers by (normalised question, `seq`) and keep the rate limits (already 20/min per signed-in fan, 120/min per IP for everyone else). |
 
-Commentary doesn't grow with fans: about 12 LLM calls a minute, shared by everyone.
+Commentary doesn't grow with fans: at most 12 LLM calls a minute, and about 430 a day, shared by everyone.
 
 ---
 
@@ -179,11 +179,11 @@ See [docs/ux-performance-checklist.md](docs/ux-performance-checklist.md) for the
 
 ## Configuration
 
-See `.env.example`. Key settings: `BALL_INTERVAL_MS` (default 2500, capped at 3000 by the admin `speed` action), `MATCH_OVERS` (default 10, a T10 demo so innings change often), `GROQ_API_KEY` / `GEMINI_API_KEY` / `OPENROUTER_API_KEY`, `REDIS_URL`, `REPLAY_MAX_BALLS`, `LLM_COMMENTARY_GAP_MS`, `ADMIN_EMAIL` / `ADMIN_PASSWORD`, `JWT_SECRET`.
+See `.env.example`. Key settings: `BALL_INTERVAL_MS` (default 2500, capped at 3000 by the admin `speed` action), `MATCH_OVERS` (default 10, a T10 demo so innings change often), `GROQ_API_KEY` / `GEMINI_API_KEY` / `OPENROUTER_API_KEY`, `REDIS_URL`, `REPLAY_MAX_BALLS`, `LLM_COMMENTARY_GAP_MS`, `LLM_COMMENTARY_DAILY_CALLS`, `ADMIN_EMAIL` / `ADMIN_PASSWORD`, `JWT_SECRET`.
 
 ## Tests
 
-`npm test` runs 110 tests in about 35 seconds (files run in parallel).
+`npm test` runs 111 tests in about 35 seconds (files run in parallel).
 
 - `test/regression.test.js`: one test per bug found in the pre-submission audit. See [docs/engineering-log.md](docs/engineering-log.md) for what broke and why.
 - `test/scaleout.test.js`: two instances sharing one database over the Redis bus.

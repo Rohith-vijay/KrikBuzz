@@ -111,7 +111,7 @@ Joining **before** reading is what closes the gap. Skipping by `seq` is what rem
 | Innings summary | Words the headline | Code picks the 3 highlights. The headline is checked too. |
 | Chat moderation | Allows or blocks a message | A word list runs first, and decides alone if the AI is down or slow (3.5 s limit). |
 
-**When a provider fails:** each has its own circuit breaker (three failures in a row and it is skipped for 30 seconds), and the next provider is tried within the same call. Live features (moderation, Ask) and background ones (commentary, summaries) have separate breakers, so a rate limit on commentary doesn't switch off moderation. With no AI at all, every feature still works from templates, rules and the word list.
+**When a provider fails:** each has its own circuit breaker (three failures in a row and it is skipped for 30 seconds), and the next provider is tried within the same call. Live features (moderation, Ask) and background ones (commentary, summaries) have separate breakers, so a rate limit on commentary doesn't switch off moderation. Commentary calls are also spread over the day, because one call every 5 seconds would use up Gemini's 500 free requests in about 42 minutes. With no AI at all, every feature still works from templates, rules and the word list.
 
 **Limits of the check:** it verifies numbers, not every word. A sentence with the right numbers but a wrong description could still get through.
 
@@ -156,4 +156,4 @@ With `REDIS_URL` set, any number of instances share events over Redis. One holds
 
 ## Tests
 
-`npm test` runs 110 tests: cricket rules, AI safety, the full API contract, reconnect and replay, two servers with a leader crash, and a real Chrome using the app. `scripts/loadtest.js` measures the live link: 50 fans at once got every ball within 0.15 seconds.
+`npm test` runs 111 tests: cricket rules, AI safety, the full API contract, reconnect and replay, two servers with a leader crash, and a real Chrome using the app. `scripts/loadtest.js` measures the live link: 50 fans at once got every ball within 0.15 seconds.
