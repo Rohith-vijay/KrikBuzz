@@ -272,8 +272,8 @@ function connect() {
     try { m = JSON.parse(ev.data); } catch { return; }
     switch (m.type) {
       case 'hello':
-        if (m.lastSeq < S.lastSeq || m.truncated) {
-          // the server's history is behind ours (database was reset), or we were away so long that the
+        if (m.lastSeq < S.lastSeq || m.truncated || (S.meta && m.history !== S.meta.createdAt)) {
+          // the server's history is not the one we have (its database was reset), or we were away so long that the
           // replay starts mid-game: load the current game over REST, then connect from there
           S.ws = null;
           ws.close();

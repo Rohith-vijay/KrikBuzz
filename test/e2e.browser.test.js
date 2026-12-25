@@ -358,3 +358,36 @@ test('accessibility: no serious or critical axe violations on any panel, in both
 test('no JavaScript errors or failed requests during the whole session', { skip }, async () => {
   assert.deepEqual(errors, []);
 });
+
+test('server came back with an empty database and is already ahead: old and new balls are not mixed', { skip }, async () => {
+  const boot = (port, ms) => startServer({
+    PORT: String(port), DATA_DIR: fs.mkdtempSync(path.join(os.tmpdir(), 'krikbuzz-e2e-reset-')), BALL_INTERVAL_MS: String(ms), LOG_LEVEL: 'silent', LLM_DISABLED: 'true', JWT_SECRET: 'e2e-secret',
+  });
+  let s = await boot(0, 300);
+  const { port } = s;
+  const ctx = await browser.createBrowserContext();
+  try {
+    const p = await ctx.newPage();
+    await p.goto(`http://localhost:${port}`, { waitUntil: 'domcontentloaded' });
+    await p.waitForFunction(() => document.querySelectorAll('#feed li[data-seq]').length >= 3, { timeout: 10_000 });
+    await p.setOfflineMode(true);
+    await s.close();
+    const seen = await p.evaluate(() => Math.max(...[...document.querySelectorAll('#feed li[data-seq]')].map((l) => Number(l.dataset.seq))));
+    s = await boot(port, 100);
+    const balls = async () => (await (await fetch(`http://localhost:${port}/api/matches/demo/balls?since=0`)).json()).balls;
+    while ((await balls()).length < seen + 5) await new Promise((r) => setTimeout(r, 100));
+    await p.setOfflineMode(false);
+    await p.evaluate(() => dispatchEvent(new Event('online')));
+    await p.waitForFunction((n) => Number(document.querySelector('#feed li[data-seq]')?.dataset.seq) > n && document.querySelector('.conn-text').textContent === 'Live', { timeout: 15_000 }, seen + 5);
+    const kept = await p.evaluate(() => {
+      dispatchEvent(new Event('pagehide')); // saves what the page holds
+      return Object.values(localStorage).map((v) => { try { return JSON.parse(v); } catch { return null; } }).find((v) => v?.balls).balls.map((b) => [b.seq, b.ts]);
+    });
+    const real = new Map((await balls()).map((b) => [b.seq, b.ts]));
+    assert.ok(kept.length > seen);
+    assert.deepEqual(kept.filter(([seq, ts]) => real.get(seq) !== ts), []);
+  } finally {
+    await ctx.close();
+    await s.close();
+  }
+});

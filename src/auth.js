@@ -3,12 +3,14 @@ import jwt from 'jsonwebtoken';
 
 /**
  * Bearer-token auth. Passwords: bcrypt (cost 10). Tokens: HS256 JWT carrying
- * only the user id; the role is re-read from the database on every request,
+ * the user id and when the account was made: ids start again if the database is
+ * lost (a host without a disk), and an old token must not open the account that
+ * now has the same id. The role is re-read from the database on every request,
  * so demoting an admin takes effect immediately and a forged role claim in a
  * token is meaningless.
  */
 export function makeAuth({ store, cfg }) {
-  const sign = (user) => jwt.sign({ sub: String(user.id) }, cfg.jwtSecret, { expiresIn: cfg.jwtTtl, algorithm: 'HS256' });
+  const sign = (user) => jwt.sign({ sub: String(user.id), reg: user.created_at }, cfg.jwtSecret, { expiresIn: cfg.jwtTtl, algorithm: 'HS256' });
 
   const publicUser = (u) => ({ id: u.id, email: u.email, name: u.name, role: u.role });
 
@@ -18,7 +20,8 @@ export function makeAuth({ store, cfg }) {
     if (!m) return null;
     try {
       const payload = jwt.verify(m[1], cfg.jwtSecret, { algorithms: ['HS256'] });
-      return store.userById(Number(payload.sub)) || null;
+      const user = store.userById(Number(payload.sub));
+      return user && user.created_at === payload.reg ? user : null;
     } catch {
       return null;
     }

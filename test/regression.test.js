@@ -320,3 +320,22 @@ test('two instances starting together on one disk end up with the same generated
   assert.deepEqual(fs.readdirSync(d), ['vapid.json'], 'no temp files left');
   fs.rmSync(d, { recursive: true, force: true });
 });
+
+test('a token from before the database was lost does not open the account that now has its id', async () => {
+  const run = async (name) => { // a server on an empty disk, and its first fan
+    const s = await startServer({ ...ENV, DATA_DIR: tmp(), JWT_SECRET: 'same-secret-after-the-reset' });
+    const url = `http://localhost:${s.port}/api/auth`;
+    const me = (token) => fetch(`${url}/me`, { headers: { authorization: `Bearer ${token}` } });
+    const r = await fetch(`${url}/signup`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: `${name}@test.dev`, password: 'secret123', name }) });
+    return { s, me, ...(await r.json()) };
+  };
+  const a = await run('before');
+  assert.equal((await a.me(a.token)).status, 200);
+  await a.s.close();
+  const b = await run('after');
+  try {
+    assert.equal(b.user.id, a.user.id, 'ids start again, which is what makes this dangerous');
+    assert.equal((await b.me(b.token)).status, 200);
+    assert.equal((await b.me(a.token)).status, 401);
+  } finally { await b.s.close(); }
+});

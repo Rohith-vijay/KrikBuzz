@@ -67,7 +67,8 @@ export class Hub {
     ws.on('error', () => {}); // 'close' always follows and does the clean-up
     const matchId = url.searchParams.get('matchId') || 'demo';
     const sinceRaw = url.searchParams.get('since');
-    if (!this.store.match(matchId)) {
+    const match = this.store.match(matchId);
+    if (!match) {
       ws.send(JSON.stringify({ type: 'error', error: `unknown match ${matchId}` }));
       ws.close(4404, 'unknown match');
       return;
@@ -98,7 +99,7 @@ export class Hub {
     if (truncated) since = lastSeq - this.replayMax;
     ws.lastSent = Math.min(since, lastSeq); // the client already has everything up to here
     this.send(ws, JSON.stringify({
-      type: 'hello', matchId, lastSeq, since, replaying: replay && since < lastSeq, ...(truncated ? { truncated } : {}),
+      type: 'hello', matchId, history: match.createdAt, lastSeq, since, replaying: replay && since < lastSeq, ...(truncated ? { truncated } : {}),
       score: this.store.score(matchId), ts: Date.now(),
     }));
 
