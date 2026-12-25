@@ -23,6 +23,8 @@ Default admin (seeded on first boot): `admin@krikbuzz.dev` / `admin12345`. With 
 
 ## Architecture
 
+The design and the reasons behind it are in [ARCHITECTURE.md](ARCHITECTURE.md).
+
 ```
  phone (PWA)  ── REST /api/* ──▶  Express API ──▶ SQLite (users, balls, predictions, chat, summaries)
       ▲                              │  ▲
