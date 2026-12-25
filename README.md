@@ -76,7 +76,7 @@ All bodies are JSON. Auth is `Authorization: Bearer <token>` (HS256 JWT holding 
 
 Messages are JSON with a `type`:
 
-- `hello`: `{lastSeq, since, replaying, score}`, sent first. `truncated: true` means the client was more than `REPLAY_MAX_BALLS` (5,000, about 3.5 h) behind: the replay starts at `since + 1`, and `GET /balls?since=` has the rest.
+- `hello`: `{history, lastSeq, since, replaying, score}`, sent first. `history` changes if the server's database was lost, so a client knows its saved balls belong to another match. `truncated: true` means the client was more than `REPLAY_MAX_BALLS` (5,000, about 3.5 h) behind: the replay starts at `since + 1`, and `GET /balls?since=` has the rest.
 - `ball`: the full delivery plus `seq` (increasing integer), `score` (score line after the ball), `ts` (server emit time), `overCompleted`, `inningsEnded`. Replayed balls also carry `replay: true`.
 - `replay_done`: sent once every missed ball has been delivered.
 - `commentary` `{seq, text, source}`: arrives after its ball. The feed never waits for the LLM.
@@ -93,7 +93,7 @@ Without `since`, the client gets only live events from now on. With `since`, it 
 
 **M2 Live feed.** Every delivery is stored with `seq`. Overs count legal balls only: wides and no-balls don't advance the over, and byes and leg-byes aren't charged to the bowler. Unit tests check that a full simulated game's batting runs + extras equal the total, and so on.
 
-**M3 Realtime.** See *Reconnect* below. Fan-out cost is one `JSON.stringify` per event per instance. Measured on a laptop: **1,000 concurrent sockets get every ball, p99 69 ms, max 75 ms**. With 50 sockets: p99 8 ms. Dropped clients that reconnect with `since` end up with a gap-free feed.
+**M3 Realtime.** See *Reconnect* below. Fan-out cost is one `JSON.stringify` per event per instance. Measured on a laptop: **1,000 concurrent sockets get every ball, p99 69 ms, max 75 ms**. With 50 sockets: p99 8 ms. On the live link (free plan), 50 sockets: every ball within 0.15 s. Dropped clients that reconnect with `since` end up with a gap-free feed.
 
 **M4 Predictions.** Open only for the next over, and locked the moment that over's first ball (legal or not) is committed. Locking is exact: the prediction insert runs `BEGIN IMMEDIATE` and checks for the over's first ball, while the ball insert and the scoring share one transaction, so the two can't interleave even across processes. A unique key gives one prediction per fan per over (8 parallel submits produce one row, which is tested). Scoring is 10 for the right bucket and 3 for the adjacent one, done in the same transaction as the over's last ball. Overs that are never bowled (all out, target reached) are voided. The leaderboard is pushed over the socket after every over.
 
@@ -115,7 +115,7 @@ Without `since`, the client gets only live events from now on. With `since`, it 
 
 ### How does a reconnecting fan get the balls they missed?
 
-1. The client keeps `lastSeq`, the highest `seq` it has applied, and persists it. On reconnect it opens `/ws?matchId=demo&since=<lastSeq>`, using exponential backoff with jitter. It also force-reconnects if no message arrives for 12 s, when the network comes back, and when the tab becomes visible.
+1. The client keeps `lastSeq`, the highest `seq` it has applied, and persists it. On reconnect it opens `/ws?matchId=demo&since=<lastSeq>`, using exponential backoff with jitter. It also force-reconnects if no message arrives for 25 s (the server sends a heartbeat every 10 s), when the network comes back, and when the tab becomes visible.
 2. The server adds the socket to the match room in **syncing** mode. Live events for that socket are buffered, not sent.
 3. It reads `seq > since` (from memory if recent, else from the DB) and sends the balls in order, 500 at a time, waiting for a slow client to catch up before sending more. Balls are **committed before they are published**, so the DB is never behind the bus.
 4. It flushes the buffer, **skipping any ball with `seq ≤ last sent`**, then switches the socket to live and sends `replay_done`.
@@ -152,7 +152,7 @@ Commentary doesn't grow with fans: about 12 LLM calls a minute, shared by everyo
 ## Performance and edge cases
 
 - **Replay from memory.** The hub keeps a contiguous window of the last 1,500 balls per match, with commentary filled in as it arrives. Older `since` values (or a fresh instance) fall back to paged DB reads. `/api/health/details` reports `replayMemory` and `replayDb`.
-- **Long absences.** A client that was offline for more than 60 s re-fetches the current game over REST instead of replaying hundreds of balls one by one, then resumes with `since`. If the server's history is behind the client's (database reset), the client starts over from the server's state.
+- **Long absences.** A client that was offline for more than 60 s re-fetches the current game over REST instead of replaying hundreds of balls one by one, then resumes with `since`. If the server's database was lost meanwhile, the client notices from `history` and starts over from the server's state.
 - **Client rendering.** A live ball prepends one feed row instead of re-rendering ~150. The scorecard only renders while its tab is open. The predict box never re-renders under the user's focus.
 - **Caching and transport.** JSON responses over 1 KB are gzip-compressed. The leaderboard is cached until the next ball, and previous-game results are cached because they never change.
 - **Simulator resilience.** If a ball write fails (for example, two leaders overlap during a failover), nothing is half-committed. The simulator resyncs from the DB and carries on. On graceful shutdown the Redis leader lock is released at once, so failover doesn't wait for the TTL.
@@ -169,7 +169,7 @@ Commentary doesn't grow with fans: about 12 LLM calls a minute, shared by everyo
 - **Navigation:** every tab has a URL (`/#chat`, `/#predict`…) that opens it directly, and Back returns to the previous tab. Tabs follow the WAI-ARIA pattern (arrow keys, Home, End).
 - **Theme:** follows the system, with a toggle that is remembered and applied before first paint (no flash).
 - **Forms:** inline validation with `aria-invalid` and focus on the first problem, show/hide password, correct `autocomplete`, `inputmode` and `enterkeyhint`, and the password is cleared after sign-in. Chat shows a character counter and a "New messages" pill instead of yanking you down while you read.
-- **Resilience:** the offline banner shows when the scorecard was saved and clears as soon as data flows again. An expired session says so. Toasts cap at three and dismiss on tap.
+- **Resilience:** the offline banner shows when the scorecard was saved and clears as soon as data flows again. If the server is still starting, the banner says so and the match begins by itself. An expired session says so. Toasts cap at three and dismiss on tap.
 - **Accessibility:** axe-core finds no serious or critical issues on any panel in either theme. Text contrast passes WCAG AA, tap targets are 36 px or larger, and reduced motion is respected. The account button's accessible name starts with its visible text. Ball events are announced to screen readers.
 - **Admin:** simulator controls in the UI (pause, resume, bowl one ball, speed), for admins only and still enforced on the server.
 
@@ -181,7 +181,7 @@ See `.env.example`. Key settings: `BALL_INTERVAL_MS` (default 2500, capped at 30
 
 ## Tests
 
-`npm test` runs 107 tests in about 20 seconds (files run in parallel).
+`npm test` runs 110 tests in about 35 seconds (files run in parallel).
 
 - `test/regression.test.js`: one test per bug found in the pre-submission audit. See [docs/engineering-log.md](docs/engineering-log.md) for what broke and why.
 - `test/scaleout.test.js`: two instances sharing one database over the Redis bus.
@@ -191,7 +191,7 @@ See `.env.example`. Key settings: `BALL_INTERVAL_MS` (default 2500, capped at 30
 - `test/contract.edge.test.js`: gzip, malformed input, chat sanitising, simulate validation, a second admin-created match, fan split and `me` rank, WS unknown match (4404), garbage or future `since`, memory replay with commentary, simulator recovery after a conflicting write, and a full restart on the same DB (seq continues, game resumes, DB replay).
 - `test/unit.platform.test.js`: LLM failover inside one call, per-provider circuit breakers, the overall timeout and the concurrency cap (with a faked `fetch`); the stranger guard; chase pace; asset fingerprinting (import rewrite, CSP hash, change detection).
 - `test/contract.web.test.js`: security headers on every response, CSP hash matches the inline script, `no-cache` index with hashed URLs and 304s, immutable assets, gzip, SPA routes vs real 404s, PWA and robots files, telemetry aggregation and validation, Ask refusing a stranger.
-- `test/e2e.browser.test.js`: headless Chrome against a real server. Covers live streaming and the title score, keyboard tabs with deep links and Back, the theme toggle surviving a reload, sign-up validation, predicting with the fan split, voice Ask, wicket notifications, a cold offline start, chat counter, send and moderation, Ask, offline and recovery, mobile layout (no horizontal scroll, tap targets), an **axe-core audit of all six panels in both themes**, and zero JS errors or failed requests across the session.
+- `test/e2e.browser.test.js`: headless Chrome against a real server. Covers live streaming and the title score, keyboard tabs with deep links and Back, the theme toggle surviving a reload, sign-up validation, predicting with the fan split, voice Ask, wicket notifications, a cold offline start, a sleeping server waking up, a server that lost its database, chat counter, send and moderation, Ask, offline and recovery, mobile layout (no horizontal scroll, tap targets), an **axe-core audit of all six panels in both themes**, and zero JS errors or failed requests across the session.
 - `test/contract.test.js`: boots the real server on a random port with a fast simulator and checks the whole API contract above, including WS replay and reconnect, 50-client fan-out within 1 s, prediction locking, scoring, duplicate and concurrent submits, chat 422/429, and admin-only simulate.
 - `scripts/loadtest.js <url> <clients> <seconds>`: run against the live link. Reports per-ball latency and gaps, and reconnects 10% of clients mid-run.
 
